@@ -51,10 +51,13 @@ interface User {
     firebaseUID?: string;
 }
 
+// ============ UPDATED: added 'others' ============
+type InventorySubMenu = 'food-items' | 'categories' | 'cups' | 'package-inventory' | 'others';
+
 interface SidebarProps {
     isOpen: boolean;
     onClose: () => void;
-    onInventorySubMenuChange?: (subMenu: 'food-items' | 'categories' | 'cups') => void;
+    onInventorySubMenuChange?: (subMenu: InventorySubMenu) => void;
 }
 
 export default function Sidebar({ isOpen, onClose, onInventorySubMenuChange }: SidebarProps) {
@@ -79,7 +82,7 @@ export default function Sidebar({ isOpen, onClose, onInventorySubMenuChange }: S
     
     // New state for dropdown
     const [isInventoryOpen, setIsInventoryOpen] = useState(false);
-    const [selectedInventorySubMenu, setSelectedInventorySubMenu] = useState<'food-items' | 'categories' | 'cups'>('food-items');
+    const [selectedInventorySubMenu, setSelectedInventorySubMenu] = useState<InventorySubMenu>('food-items');
 
     // Animation values
     const slideAnim = useRef(new Animated.Value(-300)).current;
@@ -396,28 +399,52 @@ export default function Sidebar({ isOpen, onClose, onInventorySubMenuChange }: S
         setIsInventoryOpen(!isInventoryOpen);
     };
 
-    // Handle sub-menu selection
-    const handleInventorySubMenuSelect = (subMenu: 'food-items' | 'categories' | 'cups') => {
+    // ============ UPDATED: Handle sub-menu selection ============
+    const handleInventorySubMenuSelect = (subMenu: InventorySubMenu) => {
         setSelectedInventorySubMenu(subMenu);
-        
-        // First navigate to items page
+
+        // If 'package-inventory' is selected, navigate to the new screen
+        if (subMenu === 'package-inventory') {
+            console.log('📦 Navigating to Package Inventory');
+            if (onInventorySubMenuChange) {
+                onInventorySubMenuChange(subMenu);
+            }
+            router.push('/(tabs)/package-inventory' as any);
+            onClose();
+            return;
+        }
+
+        // If 'others' is selected, navigate to the new Others screen
+        if (subMenu === 'others') {
+            console.log('🔧 Navigating to Others');
+            if (onInventorySubMenuChange) {
+                onInventorySubMenuChange(subMenu);
+            }
+            router.push('/(tabs)/others' as any);
+            onClose();
+            return;
+        }
+
+        // Otherwise navigate to items page
         router.push('/items' as any);
-        
-        // Then notify Items page to change active sidebar
+
         if (onInventorySubMenuChange) {
             onInventorySubMenuChange(subMenu);
         }
-        
+
         onClose();
     };
 
     // Check if we're on items page to highlight inventory
     const isOnItemsPage = pathname === '/items';
+    const isOnPackageInventoryPage = pathname === '/package-inventory';
+    const isOnOthersPage = pathname === '/others';
 
     // Helper function to check if a nav item is active
     const isNavActive = (key: string) => {
         if (key === 'inventory') {
-            return pathname === '/items';
+            // Inventory is active if we're on items OR package-inventory OR others
+            return pathname === '/items' || pathname === '/package-inventory' || pathname === '/others';
         }
         if (key === 'pos') return pathname === '/pos';
         if (key === 'order-status') return pathname === '/orderStatus';
@@ -431,16 +458,18 @@ export default function Sidebar({ isOpen, onClose, onInventorySubMenuChange }: S
     const mainNavItems = [
         { key: 'pos', route: '/pos', icon: 'shopping-cart', label: 'POS' },
         { key: 'order-status', route: '/orderStatus', icon: 'clipboard', label: 'Order Status' },
-        { key: 'log', route: '/log', icon: 'archive', label: 'Log' }, // ADDED LOG BUTTON HERE
+        { key: 'log', route: '/log', icon: 'archive', label: 'Log' },
         { key: 'sales', route: '/sales-expense', icon: 'bar-chart-2', label: 'Expenses' },
         { key: 'settings', route: '/settings', icon: 'settings', label: 'Settings' },
     ];
 
-    // Inventory submenu items
+    // ============ UPDATED: Added "Others" sub-item ============
     const inventorySubItems = [
         { key: 'food-items', icon: 'grid', label: 'Food Items' },
         { key: 'categories', icon: 'folder', label: 'Categories' },
         { key: 'cups', icon: 'coffee', label: 'Cups' },
+        { key: 'package-inventory', icon: 'box', label: 'Stocks' },
+        { key: 'others', icon: 'more-horizontal', label: 'Others' },
     ];
 
     return (
@@ -570,7 +599,7 @@ export default function Sidebar({ isOpen, onClose, onInventorySubMenuChange }: S
                                                 styles.dropdownItem,
                                                 selectedInventorySubMenu === subItem.key && styles.dropdownItemActive
                                             ]}
-                                            onPress={() => handleInventorySubMenuSelect(subItem.key as 'food-items' | 'categories' | 'cups')}
+                                            onPress={() => handleInventorySubMenuSelect(subItem.key as InventorySubMenu)}
                                         >
                                             <Feather
                                                 name={subItem.icon as keyof typeof Feather.glyphMap}

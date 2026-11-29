@@ -70,7 +70,11 @@ interface ReceiptData {
     firebaseId?: string;
     cupsUsed?: number;
     orderType: 'dine-in' | 'take-out';
-    notes?: string; // ADDED: notes/comment field
+    notes?: string;
+    paymentMethod?: 'cash' | 'e-wallet';
+    cashAmount?: number;
+    change?: number;
+    referenceNumber?: string;
 }
 
 interface CupItem {
@@ -103,6 +107,18 @@ interface BluetoothConnection {
     connectedAt: string | null;
 }
 
+// ✅ NEW: packageInventory shape (mirrors package-inventory.tsx)
+interface PackageInventoryGroup {
+    id: string;
+    name: string;
+    category: string;
+    items: string[];
+    stock: number;
+    firebaseId?: string;
+    isOffline?: boolean;
+    created_at?: string;
+}
+
 // Order Summary Modal Component - MOVED OUTSIDE to prevent re-renders
 const OrderSummaryModal = ({ 
     visible, 
@@ -119,8 +135,21 @@ const OrderSummaryModal = ({
     loading, 
     isProcessingOrder,
     isBluetoothConnected,
-    notes,           // ADDED: notes prop
-    setNotes         // ADDED: setNotes prop
+    notes,
+    setNotes,
+    paymentMethod,
+    setPaymentMethod,
+    cashAmount,
+    setCashAmount,
+    change,
+    setChange,
+    referenceNumber,
+    setReferenceNumber,
+    // ✅ NEW: Payment Modal state props
+    isPaymentModalVisible,
+    setIsPaymentModalVisible,
+    tempPaymentInput,
+    setTempPaymentInput
 }: { 
     visible: boolean;
     onClose: () => void;
@@ -136,160 +165,336 @@ const OrderSummaryModal = ({
     loading: boolean;
     isProcessingOrder: boolean;
     isBluetoothConnected: boolean;
-    notes: string;           // ADDED: notes type
-    setNotes: (notes: string) => void;  // ADDED: setNotes type
-}) => (
-    <Modal
-        visible={visible}
-        animationType="slide"
-        transparent={true}
-        onRequestClose={onClose}
-        statusBarTranslucent={true}
-    >
-        <ThemedView style={styles.modalOverlay}>
-            <ThemedView style={styles.orderSummaryModal}>
-                <ThemedView style={styles.modalHeader}>
-                    <ThemedView style={styles.modalTitleContainer}>
-                        <ThemedText style={styles.modalTitle}>Order Summary</ThemedText>
-                        {/* Bluetooth Icon next to title */}
-                        {isBluetoothConnected ? (
-                            <Feather name="bluetooth" size={18} color="#007AFF" style={styles.headerBluetoothIcon} />
-                        ) : (
-                            <Feather name="bluetooth" size={18} color="#DC2626" style={styles.headerBluetoothIcon} />
-                        )}
-                    </ThemedView>
-                    <TouchableOpacity
-                        style={styles.closeModalButton}
-                        onPress={onClose}
-                    >
-                        <Feather name="x" size={24} color="#854442" />
-                    </TouchableOpacity>
-                </ThemedView>
+    notes: string;
+    setNotes: (notes: string) => void;
+    paymentMethod: 'cash' | 'e-wallet' | null;
+    setPaymentMethod: (method: 'cash' | 'e-wallet' | null) => void;
+    cashAmount: string;
+    setCashAmount: (amount: string) => void;
+    change: number;
+    setChange: (change: number) => void;
+    referenceNumber: string;
+    setReferenceNumber: (ref: string) => void;
+    isPaymentModalVisible: boolean;
+    setIsPaymentModalVisible: (visible: boolean) => void;
+    tempPaymentInput: string;
+    setTempPaymentInput: (input: string) => void;
+}) => {
+    const handleCashAmountChange = (text: string) => {
+        // Only allow numbers and decimal point
+        const cleaned = text.replace(/[^0-9.]/g, '');
+        setTempPaymentInput(cleaned);
+    };
 
-                {/* Customer Name Input */}
-                <ThemedView style={styles.customerInputContainer}>
-                    <ThemedText style={styles.inputLabel}>Customer Name:</ThemedText>
-                    <TextInput
-                        style={styles.customerInput}
-                        value={customerName}
-                        onChangeText={setCustomerName}
-                        placeholder="Enter customer name"
-                        placeholderTextColor="#854442"
-                    />
-                </ThemedView>
+    const handlePaymentOk = () => {
+        if (paymentMethod === 'cash') {
+            const cash = parseFloat(tempPaymentInput) || 0;
+            if (cash < subtotal) {
+                Alert.alert('Insufficient Cash', 'Cash amount is less than the total amount!');
+                return;
+            }
+            setCashAmount(tempPaymentInput);
+            setChange(cash - subtotal);
+        } else if (paymentMethod === 'e-wallet') {
+            if (!tempPaymentInput.trim()) {
+                Alert.alert('Reference Required', 'Please enter the reference number!');
+                return;
+            }
+            setReferenceNumber(tempPaymentInput);
+            setChange(0);
+        }
+        setIsPaymentModalVisible(false);
+    };
 
-                {/* ADDED: Notes/Comment Input */}
-                <ThemedView style={styles.notesInputContainer}>
-                    <ThemedText style={styles.inputLabel}>Comment:</ThemedText>
-                    <TextInput
-                        style={styles.notesInput}
-                        value={notes}
-                        onChangeText={setNotes}
-                        placeholder="Add special instructions or notes..."
-                        placeholderTextColor="#854442"
-                        multiline={true}
-                        numberOfLines={3}
-                        textAlignVertical="top"
-                    />
-                </ThemedView>
+    const handlePaymentCancel = () => {
+        setIsPaymentModalVisible(false);
+    };
 
-                {/* Order Table Header */}
-                <ThemedView style={styles.tableHeader}>
-                    <ThemedText style={[styles.headerText, styles.itemHeader]}>Item</ThemedText>
-                    <ThemedText style={[styles.headerText, styles.priceHeader]}>Price</ThemedText>
-                    <ThemedText style={[styles.headerText, styles.qtyHeader]}>Qnt.</ThemedText>
-                    <ThemedText style={[styles.headerText, styles.totalHeader]}>Total (₱)</ThemedText>
-                </ThemedView>
-
-                {/* Order Items List - INCREASED HEIGHT */}
-                <ScrollView style={styles.orderListExpanded}>
-                    {cart.length === 0 ? (
-                        <ThemedView style={styles.emptyCartExpanded}>
-                            <Feather name="shopping-cart" size={48} color="#D4A574" />
-                            <ThemedText style={styles.emptyCartText}>No items in cart</ThemedText>
-                            <ThemedText style={styles.emptyCartSubText}>
-                                {orderType ? 'Tap on menu items to add them' : 'Select order type first'}
-                            </ThemedText>
+    return (
+        <>
+            <Modal
+                visible={visible}
+                animationType="slide"
+                transparent={true}
+                onRequestClose={onClose}
+                statusBarTranslucent={true}
+            >
+                <ThemedView style={styles.modalOverlay}>
+                    <ThemedView style={styles.orderSummaryModal}>
+                        {/* Header (Fixed) */}
+                        <ThemedView style={styles.modalHeader}>
+                            <ThemedView style={styles.modalTitleContainer}>
+                                <ThemedText style={styles.modalTitle}>Order Summary</ThemedText>
+                                {isBluetoothConnected ? (
+                                    <Feather name="bluetooth" size={18} color="#007AFF" style={styles.headerBluetoothIcon} />
+                                ) : (
+                                    <Feather name="bluetooth" size={18} color="#DC2626" style={styles.headerBluetoothIcon} />
+                                )}
+                            </ThemedView>
+                            <TouchableOpacity
+                                style={styles.closeModalButton}
+                                onPress={onClose}
+                            >
+                                <Feather name="x" size={24} color="#854442" />
+                            </TouchableOpacity>
                         </ThemedView>
-                    ) : (
-                        cart.map((item, index) => (
-                            <ThemedView key={`${item.id}-${index}`} style={styles.orderRow}>
-                                <ThemedText style={[styles.cellText, styles.itemCell]} numberOfLines={2}>
-                                    {item.name} {item.isOffline && '📱'}
-                                </ThemedText>
-                                <ThemedText style={[styles.cellText, styles.priceCell]}>₱{item.price.toFixed(2)}</ThemedText>
-                                <ThemedView style={styles.qtyCell}>
+
+                        {/* Scrollable Content */}
+                        <ScrollView style={styles.modalScrollContent} contentContainerStyle={{ paddingBottom: 10 }}>
+                            <ThemedView style={styles.customerInputContainer}>
+                                <ThemedText style={styles.inputLabel}>Customer Name:</ThemedText>
+                                <TextInput
+                                    style={styles.customerInput}
+                                    value={customerName}
+                                    onChangeText={setCustomerName}
+                                    placeholder="Enter customer name"
+                                    placeholderTextColor="#854442"
+                                />
+                            </ThemedView>
+
+                            <ThemedView style={styles.notesInputContainer}>
+                                <ThemedText style={styles.inputLabel}>Comment:</ThemedText>
+                                <TextInput
+                                    style={styles.notesInput}
+                                    value={notes}
+                                    onChangeText={setNotes}
+                                    placeholder="Add special instructions or notes..."
+                                    placeholderTextColor="#854442"
+                                    multiline={true}
+                                    numberOfLines={3}
+                                    textAlignVertical="top"
+                                />
+                            </ThemedView>
+
+                            <ThemedView style={styles.tableHeader}>
+                                <ThemedText style={[styles.headerText, styles.itemHeader]}>Item</ThemedText>
+                                <ThemedText style={[styles.headerText, styles.priceHeader]}>Price</ThemedText>
+                                <ThemedText style={[styles.headerText, styles.qtyHeader]}>Qnt.</ThemedText>
+                                <ThemedText style={[styles.headerText, styles.totalHeader]}>Total (₱)</ThemedText>
+                            </ThemedView>
+
+                            <ThemedView style={styles.orderListContainer}>
+                                {cart.length === 0 ? (
+                                    <ThemedView style={styles.emptyCartExpanded}>
+                                        <Feather name="shopping-cart" size={48} color="#D4A574" />
+                                        <ThemedText style={styles.emptyCartText}>No items in cart</ThemedText>
+                                        <ThemedText style={styles.emptyCartSubText}>
+                                            {orderType ? 'Tap on menu items to add them' : 'Select order type first'}
+                                        </ThemedText>
+                                    </ThemedView>
+                                ) : (
+                                    cart.map((item, index) => (
+                                        <ThemedView key={`${item.id}-${index}`} style={styles.orderRow}>
+                                            <ThemedText style={[styles.cellText, styles.itemCell]} numberOfLines={2}>
+                                                {item.name} {item.isOffline && '📱'}
+                                            </ThemedText>
+                                            <ThemedText style={[styles.cellText, styles.priceCell]}>₱{item.price.toFixed(2)}</ThemedText>
+                                            <ThemedView style={styles.qtyCell}>
+                                                <TouchableOpacity
+                                                    style={styles.qtyButton}
+                                                    onPress={() => updateQuantity(item.id, item.quantity - 1)}
+                                                >
+                                                    <Feather name="minus" size={12} color="#874E3B" />
+                                                </TouchableOpacity>
+                                                <ThemedText style={styles.qtyText}>{item.quantity}</ThemedText>
+                                                <TouchableOpacity
+                                                    style={styles.qtyButton}
+                                                    onPress={() => updateQuantity(item.id, item.quantity + 1)}
+                                                >
+                                                    <Feather name="plus" size={12} color="#874E3B" />
+                                                </TouchableOpacity>
+                                            </ThemedView>
+                                            <ThemedText style={[styles.cellText, styles.totalCell]}>
+                                                ₱{(item.price * item.quantity).toFixed(2)}
+                                            </ThemedText>
+                                        </ThemedView>
+                                    ))
+                                )}
+                            </ThemedView>
+
+                            {/* ============ PAYMENT SECTION ============ */}
+                            <ThemedView style={styles.totalsSection}>
+                                <ThemedView style={styles.totalRow}>
+                                    <ThemedText style={styles.totalLabel}>Sub Total</ThemedText>
+                                    <ThemedText style={styles.totalValue}>₱{subtotal.toFixed(2)}</ThemedText>
+                                </ThemedView>
+                                <ThemedView style={styles.totalRow}>
+                                    <ThemedText style={styles.totalLabel}>Other Charge</ThemedText>
+                                    <ThemedText style={styles.totalValue}>₱0.00</ThemedText>
+                                </ThemedView>
+
+                                {/* Payment Method Buttons */}
+                                <ThemedView style={styles.paymentButtonsRow}>
                                     <TouchableOpacity
-                                        style={styles.qtyButton}
-                                        onPress={() => updateQuantity(item.id, item.quantity - 1)}
+                                        style={[
+                                            styles.paymentButton,
+                                            paymentMethod === 'cash' && styles.paymentButtonActive
+                                        ]}
+                                        onPress={() => {
+                                            setPaymentMethod('cash');
+                                            setTempPaymentInput(cashAmount || '');
+                                            setIsPaymentModalVisible(true);
+                                        }}
                                     >
-                                        <Feather name="minus" size={12} color="#874E3B" />
+                                        <Feather 
+                                            name="dollar-sign" 
+                                            size={18} 
+                                            color={paymentMethod === 'cash' ? '#FFFEEA' : '#854442'} 
+                                        />
+                                        <ThemedText style={[
+                                            styles.paymentButtonText,
+                                            paymentMethod === 'cash' && styles.paymentButtonTextActive
+                                        ]}>
+                                            CASH
+                                        </ThemedText>
                                     </TouchableOpacity>
-                                    <ThemedText style={styles.qtyText}>{item.quantity}</ThemedText>
+
                                     <TouchableOpacity
-                                        style={styles.qtyButton}
-                                        onPress={() => updateQuantity(item.id, item.quantity + 1)}
+                                        style={[
+                                            styles.paymentButton,
+                                            paymentMethod === 'e-wallet' && styles.paymentButtonActive
+                                        ]}
+                                        onPress={() => {
+                                            setPaymentMethod('e-wallet');
+                                            setTempPaymentInput(referenceNumber || '');
+                                            setIsPaymentModalVisible(true);
+                                        }}
                                     >
-                                        <Feather name="plus" size={12} color="#874E3B" />
+                                        <Feather 
+                                            name="smartphone" 
+                                            size={18} 
+                                            color={paymentMethod === 'e-wallet' ? '#FFFEEA' : '#854442'} 
+                                        />
+                                        <ThemedText style={[
+                                            styles.paymentButtonText,
+                                            paymentMethod === 'e-wallet' && styles.paymentButtonTextActive
+                                        ]}>
+                                            E-WALLET
+                                        </ThemedText>
                                     </TouchableOpacity>
                                 </ThemedView>
-                                <ThemedText style={[styles.cellText, styles.totalCell]}>
-                                    ₱{(item.price * item.quantity).toFixed(2)}
+
+                                {/* Display Selected Payment Info (Read-only) */}
+                                {paymentMethod === 'cash' && cashAmount && (
+                                    <ThemedView style={styles.selectedPaymentInfo}>
+                                        <ThemedText style={styles.selectedPaymentText}>
+                                            Cash: ₱{parseFloat(cashAmount).toFixed(2)}
+                                        </ThemedText>
+                                    </ThemedView>
+                                )}
+                                {paymentMethod === 'e-wallet' && referenceNumber && (
+                                    <ThemedView style={styles.selectedPaymentInfo}>
+                                        <ThemedText style={styles.selectedPaymentText}>
+                                            Ref #: {referenceNumber}
+                                        </ThemedText>
+                                    </ThemedView>
+                                )}
+
+                                {/* CHANGE Section */}
+                                <ThemedView style={styles.changeRow}>
+                                    <ThemedText style={styles.changeLabel}>CHANGE</ThemedText>
+                                    <ThemedText style={styles.changeValue}>
+                                        ₱{paymentMethod === 'cash' ? change.toFixed(2) : '0.00'}
+                                    </ThemedText>
+                                </ThemedView>
+                            </ThemedView>
+                        </ScrollView>
+
+                        {/* Action Buttons (Fixed at bottom) */}
+                        <ThemedView style={styles.actionButtons}>
+                            <TouchableOpacity
+                                style={styles.cancelButton}
+                                onPress={() => {
+                                    clearCart();
+                                    setPaymentMethod(null);
+                                    setCashAmount('');
+                                    setChange(0);
+                                    setReferenceNumber('');
+                                    onClose();
+                                }}
+                                disabled={loading || isProcessingOrder}
+                            >
+                                <ThemedText style={styles.cancelButtonText}>
+                                    {isProcessingOrder ? 'Processing...' : 'Cancel & Reset'}
+                                </ThemedText>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                                style={[styles.placeOrderButton, (loading || isProcessingOrder || !paymentMethod) && styles.placeOrderButtonDisabled]}
+                                onPress={placeOrder}
+                                disabled={loading || isProcessingOrder || cart.length === 0 || !orderType || !paymentMethod}
+                            >
+                                <ThemedText style={styles.placeOrderButtonText}>
+                                    {isProcessingOrder ? 'Processing...' : 'Place Order'}
+                                </ThemedText>
+                            </TouchableOpacity>
+                        </ThemedView>
+                    </ThemedView>
+                </ThemedView>
+            </Modal>
+
+            {/* ✅ NEW: PAYMENT INPUT POP-UP MODAL */}
+            <Modal
+                visible={isPaymentModalVisible}
+                animationType="fade"
+                transparent={true}
+                onRequestClose={handlePaymentCancel}
+                statusBarTranslucent={true}
+            >
+                <ThemedView style={styles.paymentModalOverlay}>
+                    <ThemedView style={styles.paymentModalContainer}>
+                        <ThemedText style={styles.paymentModalTitle}>
+                            {paymentMethod === 'cash' ? 'CASH PAYMENT' : 'E-WALLET PAYMENT'}
+                        </ThemedText>
+                        
+                        <ThemedText style={styles.paymentModalLabel}>
+                            {paymentMethod === 'cash' ? 'CASH AMOUNT:' : 'REFERENCE NO:'}
+                        </ThemedText>
+                        
+                        <TextInput
+                            style={styles.paymentModalInput}
+                            value={tempPaymentInput}
+                            onChangeText={paymentMethod === 'cash' ? handleCashAmountChange : setTempPaymentInput}
+                            placeholder={paymentMethod === 'cash' ? 'Enter cash amount' : 'Enter reference number'}
+                            placeholderTextColor="#854442"
+                            keyboardType={paymentMethod === 'cash' ? 'numeric' : 'default'}
+                            autoFocus={true}
+                        />
+
+                        {/* Live Change Preview for Cash */}
+                        {paymentMethod === 'cash' && tempPaymentInput && (
+                            <ThemedView style={styles.paymentModalPreview}>
+                                <ThemedText style={styles.paymentModalPreviewLabel}>CHANGE:</ThemedText>
+                                <ThemedText style={styles.paymentModalPreviewValue}>
+                                    ₱{Math.max(0, (parseFloat(tempPaymentInput) || 0) - subtotal).toFixed(2)}
                                 </ThemedText>
                             </ThemedView>
-                        ))
-                    )}
-                </ScrollView>
+                        )}
 
-                {/* Totals Section */}
-                <ThemedView style={styles.totalsSection}>
-                    <ThemedView style={styles.totalRow}>
-                        <ThemedText style={styles.totalLabel}>Sub total</ThemedText>
-                        <ThemedText style={styles.totalValue}>₱{subtotal.toFixed(2)}</ThemedText>
-                    </ThemedView>
-                    <ThemedView style={styles.totalRow}>
-                        <ThemedText style={styles.totalLabel}>Other Charge</ThemedText>
-                        <ThemedText style={styles.totalValue}>₱0.00</ThemedText>
-                    </ThemedView>
-                    <ThemedView style={[styles.totalRow, styles.grandTotal]}>
-                        <ThemedText style={styles.grandTotalLabel}>Amount to Pay</ThemedText>
-                        <ThemedText style={styles.grandTotalValue}>₱{total.toFixed(2)}</ThemedText>
+                        <ThemedView style={styles.paymentModalButtons}>
+                            <TouchableOpacity
+                                style={styles.paymentModalCancelButton}
+                                onPress={handlePaymentCancel}
+                            >
+                                <ThemedText style={styles.paymentModalCancelText}>CANCEL</ThemedText>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                                style={styles.paymentModalOkButton}
+                                onPress={handlePaymentOk}
+                            >
+                                <ThemedText style={styles.paymentModalOkText}>OK</ThemedText>
+                            </TouchableOpacity>
+                        </ThemedView>
                     </ThemedView>
                 </ThemedView>
-
-                {/* Action Buttons */}
-                <ThemedView style={styles.actionButtons}>
-                    <TouchableOpacity
-                        style={styles.cancelButton}
-                        onPress={() => {
-                            clearCart();
-                            onClose();
-                        }}
-                        disabled={loading || isProcessingOrder}
-                    >
-                        <ThemedText style={styles.cancelButtonText}>
-                            {isProcessingOrder ? 'Processing...' : 'Cancel & Reset'}
-                        </ThemedText>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                        style={[styles.placeOrderButton, (loading || isProcessingOrder) && styles.placeOrderButtonDisabled]}
-                        onPress={placeOrder}
-                        disabled={loading || isProcessingOrder || cart.length === 0 || !orderType}
-                    >
-                        <ThemedText style={styles.placeOrderButtonText}>
-                            {isProcessingOrder ? 'Processing...' : 'Place Order'}
-                        </ThemedText>
-                    </TouchableOpacity>
-                </ThemedView>
-            </ThemedView>
-        </ThemedView>
-    </Modal>
-);
+            </Modal>
+        </>
+    );
+};
 
 export default function PosScreen() {
     const [searchQuery, setSearchQuery] = useState('');
     const [cart, setCart] = useState<MenuItem[]>([]);
-    const [selectedCategory, setSelectedCategory] = useState<string>('All');
+    const [selectedCategory, setSelectedCategory] = useState<string>('');
     const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
     const [categories, setCategories] = useState<Category[]>([]);
     const [loading, setLoading] = useState(false);
@@ -305,9 +510,18 @@ export default function PosScreen() {
     const [bluetoothDeviceName, setBluetoothDeviceName] = useState<string>('');
     const [bluetoothConnection, setBluetoothConnection] = useState<BluetoothConnection | null>(null);
     const [isOrderSummaryVisible, setIsOrderSummaryVisible] = useState(false);
-    const [notes, setNotes] = useState<string>(''); // ADDED: notes state
+    const [notes, setNotes] = useState<string>('');
+    
+    // ✅ Payment states
+    const [paymentMethod, setPaymentMethod] = useState<'cash' | 'e-wallet' | null>(null);
+    const [cashAmount, setCashAmount] = useState<string>('');
+    const [change, setChange] = useState<number>(0);
+    const [referenceNumber, setReferenceNumber] = useState<string>('');
 
-    // Initialize Firebase
+    // ✅ NEW: Payment Modal Popup states
+    const [isPaymentModalVisible, setIsPaymentModalVisible] = useState(false);
+    const [tempPaymentInput, setTempPaymentInput] = useState('');
+
     const db = getFirestore(app);
 
     // Check Bluetooth connection status
@@ -344,7 +558,6 @@ export default function PosScreen() {
         };
     }, []);
 
-    // Spinning animation effect
     useEffect(() => {
         if (isProcessingOrder) {
             Animated.loop(
@@ -364,7 +577,6 @@ export default function PosScreen() {
         outputRange: ['0deg', '360deg']
     });
 
-    // Function to get connection mode
     const getConnectionMode = async (): Promise<'online' | 'offline'> => {
         try {
             const mode = await NetworkScanner.getApiBaseUrl();
@@ -409,7 +621,6 @@ export default function PosScreen() {
 
             console.log('🔥 POS Fetching from FIREBASE (ONLINE MODE)...');
 
-            // Fetch active items from Firebase
             const itemsCollection = collection(db, 'items');
             const itemsQuery = query(itemsCollection, where('status', '==', true));
             const itemsSnapshot = await getDocs(itemsQuery);
@@ -440,7 +651,6 @@ export default function PosScreen() {
         } catch (error) {
             console.error('❌ Error loading menu items:', error);
 
-            // Fallback to local storage
             const syncService = OfflineSyncService.getInstance();
             const offlineItems = await syncService.getItems();
             const offlinePosItems: MenuItem[] = offlineItems
@@ -463,109 +673,107 @@ export default function PosScreen() {
     };
 
     const loadCategories = async () => {
-        try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
+    try {
+        const syncService = OfflineSyncService.getInstance();
+        const connectionMode = await getConnectionMode();
 
-            if (connectionMode === 'offline') {
-                console.log('📱 POS Loading OFFLINE categories (local storage)...');
-
-                const offlineCategories = await syncService.getLocalCategories();
-
-                const uniqueCategories = offlineCategories.filter((category, index, self) =>
-                    index === self.findIndex((c) => c.name === category.name)
-                );
-
-                const allCategories: Category[] = [
-                    { id: 'all', name: 'All', icon: 'grid', items_count: 0 },
-                    ...uniqueCategories.map(cat => ({
-                        ...cat,
-                        isOffline: true
-                    }))
-                ];
-
-                setCategories(allCategories);
-                console.log('✅ POS Loaded OFFLINE categories:', allCategories.length, 'categories');
-                return;
-            }
-
-            console.log('🔥 POS Fetching categories from FIREBASE (ONLINE MODE)...');
-
-            // Fetch categories from Firebase
-            const categoriesCollection = collection(db, 'categories');
-            const categoriesSnapshot = await getDocs(categoriesCollection);
-
-            const firebaseCategories: Category[] = categoriesSnapshot.docs.map(doc => {
-                const data = doc.data();
-                return {
-                    id: doc.id,
-                    name: data.name || '',
-                    icon: data.icon || 'folder',
-                    items_count: data.items_count || 0,
-                    isOffline: false,
-                    firebaseId: doc.id
-                };
-            });
-
-            // Also get local categories for fallback
+        if (connectionMode === 'offline') {
             const offlineCategories = await syncService.getLocalCategories();
-
-            const allCategoriesRaw = [
-                ...firebaseCategories,
-                ...offlineCategories.map(cat => ({
-                    ...cat,
-                    isOffline: true
-                }))
-            ];
-
-            const uniqueCategories = allCategoriesRaw.filter((category, index, self) =>
-                index === self.findIndex((c) => c.name === category.name)
-            );
-
-            const finalCategories: Category[] = [
-                { id: 'all', name: 'All', icon: 'grid', items_count: 0 },
-                ...uniqueCategories
-            ];
-
-            setCategories(finalCategories);
-            console.log('✅ POS Loaded MERGED categories:', finalCategories.length, 'categories');
-
-        } catch (error) {
-            console.error('❌ Error loading categories:', error);
-
-            // Fallback to local storage
-            const syncService = OfflineSyncService.getInstance();
-            const offlineCategories = await syncService.getLocalCategories();
-
             const uniqueCategories = offlineCategories.filter((category, index, self) =>
                 index === self.findIndex((c) => c.name === category.name)
             );
 
             const allCategories: Category[] = [
                 { id: 'all', name: 'All', icon: 'grid', items_count: 0 },
-                ...uniqueCategories.map(cat => ({
-                    ...cat,
-                    isOffline: true
-                }))
+                ...uniqueCategories.map(cat => ({ ...cat, isOffline: true }))
             ];
 
             setCategories(allCategories);
-            setIsOnlineMode(false);
+            
+            // ✅ AUTO SELECT FIRST CATEGORY (DILI "ALL")
+            const firstRealCategory = allCategories.find(c => c.id !== 'all');
+            if (firstRealCategory) {
+                setSelectedCategory(firstRealCategory.name);
+            }
+            return;
         }
-    };
 
-    // Function to reset everything
+        const categoriesCollection = collection(db, 'categories');
+        const categoriesSnapshot = await getDocs(categoriesCollection);
+        const firebaseCategories: Category[] = categoriesSnapshot.docs.map(doc => ({
+            id: doc.id,
+            name: doc.data().name || '',
+            icon: doc.data().icon || 'folder',
+            items_count: doc.data().items_count || 0,
+            isOffline: false,
+            firebaseId: doc.id
+        }));
+
+        const offlineCategories = await syncService.getLocalCategories();
+        const allCategoriesRaw = [
+            ...firebaseCategories,
+            ...offlineCategories.map(cat => ({ ...cat, isOffline: true }))
+        ];
+
+        const uniqueCategories = allCategoriesRaw.filter((category, index, self) =>
+            index === self.findIndex((c) => c.name === category.name)
+        );
+
+        const finalCategories: Category[] = [
+            { id: 'all', name: 'All', icon: 'grid', items_count: 0 },
+            ...uniqueCategories
+        ];
+
+        setCategories(finalCategories);
+
+        // ✅ AUTO SELECT FIRST CATEGORY (DILI "ALL")
+        const firstRealCategory = finalCategories.find(c => c.id !== 'all');
+        if (firstRealCategory) {
+            setSelectedCategory(firstRealCategory.name);
+        }
+
+    } catch (error) {
+        console.error('❌ Error loading categories:', error);
+        const syncService = OfflineSyncService.getInstance();
+        const offlineCategories = await syncService.getLocalCategories();
+        const uniqueCategories = offlineCategories.filter((category, index, self) =>
+            index === self.findIndex((c) => c.name === category.name)
+        );
+
+        const allCategories: Category[] = [
+            { id: 'all', name: 'All', icon: 'grid', items_count: 0 },
+            ...uniqueCategories.map(cat => ({ ...cat, isOffline: true }))
+        ];
+
+        setCategories(allCategories);
+        setIsOnlineMode(false);
+
+        // ✅ AUTO SELECT FIRST CATEGORY (DILI "ALL")
+        const firstRealCategory = allCategories.find(c => c.id !== 'all');
+        if (firstRealCategory) {
+            setSelectedCategory(firstRealCategory.name);
+        }
+    }
+};
+
     const resetPOSState = () => {
         console.log('🔄 Resetting POS state...');
         setCart([]);
         setCustomerName('');
-        setNotes(''); // ADDED: reset notes
+        setNotes('');
         setCupCount(0);
         setOrderType(null);
         setSearchQuery('');
-        setSelectedCategory('All');
+        setSelectedCategory('');
         setShowReceiptModal(false);
         setCurrentReceipt(null);
+        // ✅ Reset payment states
+        setPaymentMethod(null);
+        setCashAmount('');
+        setChange(0);
+        setReferenceNumber('');
+        setIsPaymentModalVisible(false);
+        setTempPaymentInput('');
         console.log('✅ POS state reset complete');
     };
 
@@ -574,30 +782,33 @@ export default function PosScreen() {
             console.log('📍 POS Screen focused - loading data and resetting state');
             loadMenuItems();
             loadCategories();
-
-            // CHECK AND RESET ORDER COUNTER IF NEW DAY
             checkAndResetOrderCounter();
-
-            // RESET STATE WHEN SCREEN GETS FOCUS
             resetPOSState();
 
-            // Clear cart when screen loses focus
             return () => {
                 console.log('📍 POS Screen unfocused - clearing cart');
                 setCart([]);
                 setCustomerName('');
-                setNotes(''); // ADDED: reset notes on unfocus
+                setNotes('');
                 setCupCount(0);
                 setIsOrderSummaryVisible(false);
+                setIsPaymentModalVisible(false);
             };
         }, [])
     );
 
-    const filteredItems = menuItems.filter(item =>
-        item.name.toLowerCase().includes(searchQuery.toLowerCase()) &&
-        (selectedCategory === 'All' || item.category === selectedCategory) &&
-        item.status === true
-    );
+    const filteredItems = menuItems.filter(item => {
+    // 1. Check search match
+    const matchesSearch = item.name.toLowerCase().includes(searchQuery.toLowerCase());
+    
+    // 2. Kung naay gi-type sa search, i-ignore ang category (Search All)
+    // Kung wala, mag-base sa selectedCategory
+    const matchesCategory = searchQuery.trim() !== '' 
+        ? true 
+        : (item.category === selectedCategory);
+
+    return matchesSearch && matchesCategory && item.status === true;
+});
 
     const subtotal = cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
     const total = subtotal;
@@ -616,17 +827,14 @@ export default function PosScreen() {
             return;
         }
 
-        // Check if item requires cup - ONLY FOR TAKE OUT ORDERS
         const requiresCup = orderType === 'take-out' && checkItemRequiresCup(item);
 
-        // Update stocks
         setMenuItems(prev => prev.map(menuItem =>
             menuItem.id === item.id
                 ? { ...menuItem, stocks: menuItem.stocks - 1 }
                 : menuItem
         ));
 
-        // Add to cart
         setCart(prev => {
             const existing = prev.find(cartItem => cartItem.id === item.id);
             if (existing) {
@@ -639,7 +847,6 @@ export default function PosScreen() {
             return [...prev, { ...item, quantity: 1 }];
         });
 
-        // If item requires cup AND it's take out, increment cup count
         if (requiresCup) {
             setCupCount(prev => prev + 1);
         }
@@ -652,7 +859,6 @@ export default function PosScreen() {
         if (cartItem) {
             const requiresCup = menuItem ? (orderType === 'take-out' && checkItemRequiresCup(menuItem)) : false;
 
-            // Update cup count if item requires cup and it's take out
             if (requiresCup) {
                 setCupCount(prev => Math.max(0, prev - cartItem.quantity));
             }
@@ -695,7 +901,6 @@ export default function PosScreen() {
             item.id === id ? { ...item, quantity: newQuantity } : item
         ));
 
-        // Update cup count if item requires cup and it's take out
         if (requiresCup) {
             setCupCount(prev => prev + quantityDifference);
         }
@@ -711,28 +916,39 @@ export default function PosScreen() {
         });
         setCart([]);
         setCustomerName('');
-        setNotes(''); // ADDED: clear notes
+        setNotes('');
         setCupCount(0);
+        // ✅ Reset payment states
+        setPaymentMethod(null);
+        setCashAmount('');
+        setChange(0);
+        setReferenceNumber('');
+        setIsPaymentModalVisible(false);
+        setTempPaymentInput('');
     };
 
-    // Function to reset everything after order completion
     const resetAfterOrder = () => {
         console.log('🔄 Resetting after order completion...');
         setCart([]);
         setCustomerName('');
-        setNotes(''); // ADDED: reset notes after order
+        setNotes('');
         setCupCount(0);
         setOrderType(null);
         setShowReceiptModal(false);
         setCurrentReceipt(null);
         setIsOrderSummaryVisible(false);
+        // ✅ Reset payment states
+        setPaymentMethod(null);
+        setCashAmount('');
+        setChange(0);
+        setReferenceNumber('');
+        setIsPaymentModalVisible(false);
+        setTempPaymentInput('');
 
-        // Reload menu items to reflect updated stocks
         loadMenuItems();
         console.log('✅ Reset after order complete');
     };
 
-    // Update item stocks and sales in Firebase
     const updateItemStocksAndSales = async (itemId: string, newStocks: number, quantitySold: number) => {
         try {
             const connectionMode = await getConnectionMode();
@@ -761,16 +977,162 @@ export default function PosScreen() {
         }
     };
 
-    // Function to generate sequential order numbers that reset at 12 AM
+    // ============================================================
+    // ✅ NEW FUNCTION: Deduct from packageInventory.stock
+    // ============================================================
+    const deductPackageInventoryStocks = async (
+        orderCart: MenuItem[],
+        connectionMode: 'online' | 'offline'
+    ) => {
+        try {
+            const syncService = OfflineSyncService.getInstance();
+            console.log('📦 [PACKAGE INVENTORY] Starting stock deduction...');
+
+            // Group order cart quantities by itemName (sum across identical names)
+            const qtyByName: Record<string, number> = {};
+            for (const cartItem of orderCart) {
+                qtyByName[cartItem.name] = (qtyByName[cartItem.name] || 0) + cartItem.quantity;
+            }
+
+            console.log('📦 Items to deduct:', qtyByName);
+
+            if (connectionMode === 'online') {
+                // ONLINE: fetch groups from Firebase, update matched groups
+                const snap = await getDocs(collection(db, 'packageInventory'));
+                const groups: PackageInventoryGroup[] = snap.docs.map(d => {
+                    const data = d.data();
+                    let items: string[] = [];
+                    if (Array.isArray(data.items)) {
+                        items = data.items.filter((x: any) => typeof x === 'string');
+                    } else if (typeof data.itemName === 'string' && data.itemName) {
+                        items = [data.itemName];
+                    }
+                    return {
+                        id: d.id,
+                        name: data.name || '',
+                        category: data.category || '',
+                        items,
+                        stock:
+                            typeof data.stock === 'number'
+                                ? data.stock
+                                : (data.stockPackage || 0),
+                        firebaseId: d.id,
+                        isOffline: false,
+                        created_at: data.created_at || '',
+                    };
+                });
+
+                for (const group of groups) {
+                    // How many of this group's items appear in the order?
+                    let deductQty = 0;
+                    for (const itemName of group.items) {
+                        if (qtyByName[itemName]) {
+                            deductQty += qtyByName[itemName];
+                        }
+                    }
+                    if (deductQty <= 0) continue;
+
+                    const newStock = Math.max(0, group.stock - deductQty);
+
+                    // Update Firebase
+                    try {
+                        const groupDoc = doc(db, 'packageInventory', group.id);
+                        await updateDoc(groupDoc, {
+                            stock: newStock,
+                            updated_at: new Date().toISOString(),
+                        });
+                        console.log(
+                            `✅ Firebase packageInventory updated: ${group.name} — ${group.category} (${group.stock} → ${newStock}, -${deductQty})`
+                        );
+                    } catch (fbErr) {
+                        console.log('⚠️ Firebase packageInventory update failed:', fbErr);
+                    }
+
+                    // Update local backup
+                    try {
+                        const currentLocal = await syncService.getItem('packageInventory');
+                        const localList: PackageInventoryGroup[] = currentLocal ? JSON.parse(currentLocal) : [];
+                        const updatedLocal = localList.map(g =>
+                            g.id === group.id ? { ...g, stock: newStock } : g
+                        );
+                        await syncService.setItem('packageInventory', JSON.stringify(updatedLocal));
+                    } catch (lErr) {
+                        console.log('⚠️ Local packageInventory backup failed:', lErr);
+                    }
+                }
+            } else {
+                // OFFLINE: update only local storage
+                const currentLocal = await syncService.getItem('packageInventory');
+                const localList: PackageInventoryGroup[] = currentLocal ? JSON.parse(currentLocal) : [];
+
+                if (localList.length === 0) {
+                    console.log('📦 No local packageInventory found — skipping');
+                    return;
+                }
+
+                const updatedLocal = localList.map(group => {
+                    const groupItems: string[] = Array.isArray(group.items)
+                        ? group.items
+                        : (group as any).itemName ? [(group as any).itemName] : [];
+
+                    let deductQty = 0;
+                    for (const itemName of groupItems) {
+                        if (qtyByName[itemName]) deductQty += qtyByName[itemName];
+                    }
+                    if (deductQty <= 0) return group;
+
+                    const newStock = Math.max(0, (group.stock || 0) - deductQty);
+                    console.log(
+                        `✅ Local packageInventory updated: ${group.name} — ${group.category} (${group.stock} → ${newStock}, -${deductQty})`
+                    );
+
+                    // Queue pending update for later Firebase sync
+                    const pendingItem: PendingItem = {
+                        id: `pkg_inv_update_${group.id}_${Date.now()}`,
+                        type: 'UPDATE_ITEM',
+                        data: {
+                            firebaseId: group.firebaseId,
+                            stock: newStock,
+                            source: 'packageInventory',
+                        },
+                        timestamp: Date.now(),
+                        retryCount: 0,
+                    };
+                    return { ...group, stock: newStock, _pending: pendingItem } as any;
+                });
+
+                // Save updated local list
+                await syncService.setItem('packageInventory', JSON.stringify(
+                    updatedLocal.map((g: any) => {
+                        const { _pending, ...rest } = g;
+                        return rest;
+                    })
+                ));
+
+                // Push pending items
+                const pendingItems = await syncService.getPendingItems();
+                for (const g of updatedLocal as any[]) {
+                    if (g._pending) pendingItems.push(g._pending);
+                }
+                await syncService.setItem('pendingItems', JSON.stringify(pendingItems));
+
+                console.log('📬 Package inventory update queued for sync (offline)');
+            }
+
+            console.log('🎉 [PACKAGE INVENTORY] Deduction complete');
+        } catch (error) {
+            console.error('❌ [PACKAGE INVENTORY] Deduction failed:', error);
+            // Don't throw — order should still succeed
+        }
+    };
+
     const generateSequentialOrderNumber = async (): Promise<string> => {
         try {
             const syncService = OfflineSyncService.getInstance();
 
-            // Get current date for daily reset
             const now = new Date();
             const today = now.toDateString();
 
-            // Get last order info from local storage
             const lastOrderInfo = await syncService.getItem('lastOrderInfo');
 
             let lastOrderNumber = 0;
@@ -782,31 +1144,25 @@ export default function PosScreen() {
                 lastOrderDate = info.date || '';
             }
 
-            // Reset counter if it's a new day
             if (lastOrderDate !== today) {
                 lastOrderNumber = 0;
             }
 
-            // Increment order number
             const newOrderNumber = lastOrderNumber + 1;
 
-            // Save updated order info
             await syncService.setItem('lastOrderInfo', JSON.stringify({
                 number: newOrderNumber,
                 date: today
             }));
 
-            // Format order number with leading zeros (001, 002, etc.)
             return `ORD-${newOrderNumber.toString().padStart(2, '0')}`;
 
         } catch (error) {
             console.error('❌ Error generating sequential order number:', error);
-            // Fallback to timestamp-based ID
             return `ORD-${Date.now()}`;
         }
     };
 
-    // Function to check if we need to reset the order counter
     const checkAndResetOrderCounter = async (): Promise<void> => {
         try {
             const syncService = OfflineSyncService.getInstance();
@@ -817,7 +1173,6 @@ export default function PosScreen() {
                 const lastDate = info.date || '';
                 const today = new Date().toDateString();
 
-                // Reset if it's a new day
                 if (lastDate !== today) {
                     await syncService.setItem('lastOrderInfo', JSON.stringify({
                         number: 0,
@@ -847,6 +1202,25 @@ export default function PosScreen() {
             return;
         }
 
+        // ✅ Validate payment
+        if (!paymentMethod) {
+            Alert.alert('Select Payment Method', 'Please select Cash or E-Wallet first!');
+            return;
+        }
+
+        if (paymentMethod === 'cash') {
+            const cash = parseFloat(cashAmount) || 0;
+            if (cash < subtotal) {
+                Alert.alert('Insufficient Cash', 'Cash amount is less than the total amount!');
+                return;
+            }
+        }
+
+        if (paymentMethod === 'e-wallet' && !referenceNumber.trim()) {
+            Alert.alert('Reference Required', 'Please enter the reference number for E-Wallet payment!');
+            return;
+        }
+
         setLoading(true);
         setIsProcessingOrder(true);
         try {
@@ -864,16 +1238,20 @@ export default function PosScreen() {
                 status: 'unpaid',
                 cupsUsed: orderType === 'take-out' ? cupCount : 0,
                 orderType: orderType,
-                notes: notes.trim() || '' // ADDED: include notes in receipt data
+                notes: notes.trim() || '',
+                paymentMethod: paymentMethod,
+                cashAmount: paymentMethod === 'cash' ? parseFloat(cashAmount) : undefined,
+                change: paymentMethod === 'cash' ? change : 0,
+                referenceNumber: paymentMethod === 'e-wallet' ? referenceNumber.trim() : undefined
             };
 
             console.log('🔄 [FIREBASE ORDER] Starting order process...');
             console.log('🌐 Current Mode:', connectionMode === 'offline' ? 'OFFLINE' : 'ONLINE');
             console.log('🥤 Total cups used in this order:', cupCount);
             console.log('📝 Order Type:', orderType);
-            console.log('📝 Order Notes:', notes); // ADDED: log notes
+            console.log('📝 Order Notes:', notes);
+            console.log('💳 Payment Method:', paymentMethod);
 
-            // STEP 1: ALWAYS SAVE TO LOCAL STORAGE FIRST
             console.log('💾 Step 1: Saving to LOCAL storage...');
             const existingReceipts = await syncService.getItem('pendingReceipts');
             const receipts = existingReceipts ? JSON.parse(existingReceipts) : [];
@@ -882,18 +1260,15 @@ export default function PosScreen() {
 
             console.log('✅ Step 1 COMPLETE: Saved to LOCAL storage');
 
-            // STEP 2: UPDATE CUP STOCKS (BOTH ONLINE AND OFFLINE) - ONLY FOR TAKE OUT
             console.log('🥤 Step 2: Updating cup stocks...');
             if (orderType === 'take-out' && cupCount > 0) {
                 await updateCupStocksForOrder(cupCount, connectionMode);
             }
 
-            // STEP 3: TRY TO SAVE TO FIREBASE IF ONLINE
             if (connectionMode === 'online') {
                 console.log('🔥 Step 3: Attempting to save to FIREBASE...');
 
                 try {
-                    // Save order to Firebase with notes field
                     const orderData = {
                         orderId: receiptData.orderId,
                         customerName: receiptData.customerName,
@@ -911,7 +1286,11 @@ export default function PosScreen() {
                         created_at: new Date().toISOString(),
                         cups_used: cupCount,
                         order_type: orderType,
-                        notes: receiptData.notes || '' // ADDED: save notes to Firestore
+                        notes: receiptData.notes || '',
+                        payment_method: paymentMethod,
+                        cash_amount: receiptData.cashAmount || null,
+                        change_amount: receiptData.change || 0,
+                        reference_number: receiptData.referenceNumber || null
                     };
 
                     const docRef = await addDoc(collection(db, 'orders'), orderData);
@@ -921,13 +1300,11 @@ export default function PosScreen() {
                         firebaseId: firebaseId,
                         orderId: receiptData.orderId,
                         orderType: orderType,
-                        notes: receiptData.notes // ADDED: confirm notes saved
+                        notes: receiptData.notes
                     });
 
-                    // Update receipt data with Firebase ID
                     receiptData.firebaseId = firebaseId;
 
-                    // STEP 4: UPDATE ITEM STOCKS AND SALES IN FIREBASE
                     console.log('📦 Step 4: Updating item stocks and sales in Firebase...');
 
                     for (const cartItem of cart) {
@@ -936,7 +1313,6 @@ export default function PosScreen() {
                             const newStocks = currentItem.stocks;
                             const quantitySold = cartItem.quantity;
 
-                            // Update Firebase
                             await updateItemStocksAndSales(cartItem.id, newStocks, quantitySold);
 
                             console.log('✅ Updated stocks for:', cartItem.name, {
@@ -948,7 +1324,11 @@ export default function PosScreen() {
 
                     console.log('✅ Step 4 COMPLETE: All item stocks updated in Firebase');
 
-                    // STEP 5: UPDATE LOCAL STORAGE WITH FIREBASE INFO
+                    // ✅ NEW STEP: Deduct packageInventory.stock
+                    console.log('📦 Step 4b: Deducting packageInventory stocks (ONLINE)...');
+                    await deductPackageInventoryStocks(cart, connectionMode);
+                    console.log('✅ Step 4b COMPLETE: Package inventory stocks deducted');
+
                     console.log('🔄 Step 5: Updating local record with Firebase info...');
                     const updatedReceipts = receipts.map((receipt: ReceiptData) =>
                         receipt.orderId === receiptData.orderId
@@ -964,12 +1344,20 @@ export default function PosScreen() {
                 } catch (firebaseError) {
                     console.error('❌ Firebase save error:', firebaseError);
                     console.log('📱 Order saved to local storage only. Firebase sync will be retried later.');
+
+                    // ✅ Even if Firebase fails, still try local packageInventory deduction
+                    console.log('📦 Fallback: Deducting packageInventory (LOCAL)...');
+                    await deductPackageInventoryStocks(cart, 'offline');
                 }
             } else {
                 console.log('📱 Step 3: Offline mode - Only saved to LOCAL storage');
+
+                // ✅ OFFLINE: Deduct packageInventory.stock from local storage
+                console.log('📦 Step 3b: Deducting packageInventory stocks (OFFLINE)...');
+                await deductPackageInventoryStocks(cart, 'offline');
+                console.log('✅ Step 3b COMPLETE: Local package inventory deducted');
             }
 
-            // Show receipt modal AFTER processing is complete
             setCurrentReceipt(receiptData);
             setShowReceiptModal(true);
             setIsOrderSummaryVisible(false);
@@ -990,7 +1378,11 @@ export default function PosScreen() {
                 timestamp: new Date().toLocaleString(),
                 status: 'unpaid',
                 orderType: orderType!,
-                notes: notes.trim() || '' // ADDED: include notes in fallback receipt
+                notes: notes.trim() || '',
+                paymentMethod: paymentMethod || undefined,
+                cashAmount: paymentMethod === 'cash' ? parseFloat(cashAmount) : undefined,
+                change: paymentMethod === 'cash' ? change : 0,
+                referenceNumber: paymentMethod === 'e-wallet' ? referenceNumber.trim() : undefined
             };
             setCurrentReceipt(receiptData);
             setShowReceiptModal(true);
@@ -1001,7 +1393,6 @@ export default function PosScreen() {
         }
     };
 
-    // Function to update cup stocks when order is placed
     const updateCupStocksForOrder = async (cupsUsed: number, connectionMode: 'online' | 'offline') => {
         try {
             const syncService = OfflineSyncService.getInstance();
@@ -1009,10 +1400,8 @@ export default function PosScreen() {
             console.log(`🥤 Updating cup stocks: ${cupsUsed} cups used`);
 
             if (connectionMode === 'online') {
-                // ONLINE MODE: Update cups in Firebase
                 console.log('🔥 Updating cup stocks in Firebase...');
 
-                // Get all cups from Firebase
                 const cupsCollection = collection(db, 'cups');
                 const cupsSnapshot = await getDocs(cupsCollection);
                 const firebaseCups: CupItem[] = cupsSnapshot.docs.map(doc => ({
@@ -1030,7 +1419,6 @@ export default function PosScreen() {
                     return;
                 }
 
-                // For simplicity, use the first available cup
                 const cupToUpdate = firebaseCups[0];
                 const newStocks = Math.max(0, cupToUpdate.stocks - cupsUsed);
 
@@ -1040,7 +1428,6 @@ export default function PosScreen() {
                     return;
                 }
 
-                // Update Firebase
                 const cupDoc = doc(db, 'cups', cupToUpdate.id);
                 await updateDoc(cupDoc, {
                     stocks: newStocks,
@@ -1054,7 +1441,6 @@ export default function PosScreen() {
                     cupsUsed: cupsUsed
                 });
 
-                // Also update local storage for consistency
                 const localCups = await syncService.getCups();
                 if (localCups.length > 0) {
                     const updatedLocalCups = localCups.map(cup =>
@@ -1067,7 +1453,6 @@ export default function PosScreen() {
                 }
 
             } else {
-                // OFFLINE MODE: Update cups in local storage only
                 console.log('📱 Updating cup stocks in local storage...');
 
                 const localCups = await syncService.getCups();
@@ -1076,7 +1461,6 @@ export default function PosScreen() {
                     return;
                 }
 
-                // Use the first available cup
                 const cupToUpdate = localCups[0];
                 const newStocks = Math.max(0, cupToUpdate.stocks - cupsUsed);
 
@@ -1101,7 +1485,6 @@ export default function PosScreen() {
                     cupsUsed: cupsUsed
                 });
 
-                // Add to pending items for Firebase sync when online
                 const pendingItem: PendingItem = {
                     id: `cup_update_${Date.now()}`,
                     type: 'UPDATE_CUP',
@@ -1130,12 +1513,10 @@ export default function PosScreen() {
         return !!item.cupName && item.cupName.trim() !== '' && item.stocks > 0;
     };
 
-    // Function to generate compact receipt content - UPDATED to include notes
     const generateCompactReceiptContent = (receipt: ReceiptData): string => {
         const currentDate = new Date().toLocaleDateString();
         const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-        // Create compact receipt content
         let receiptContent = `
 KAPE SPOT
 ------------
@@ -1146,7 +1527,6 @@ CUSTOMER: ${receipt.customerName}
 TYPE: ${receipt.orderType === 'dine-in' ? 'DINE IN' : 'TAKE OUT'}
 `;
 
-        // ADDED: Include notes on receipt if present
         if (receipt.notes && receipt.notes.trim()) {
             receiptContent += `NOTES: ${receipt.notes.substring(0, 40)}\n`;
         }
@@ -1154,7 +1534,6 @@ TYPE: ${receipt.orderType === 'dine-in' ? 'DINE IN' : 'TAKE OUT'}
         receiptContent += `------------
 `;
 
-        // Add items in compact format
         receipt.items.forEach(item => {
             const itemName = item.name.length > 16 ? item.name.substring(0, 16) + '...' : item.name;
             receiptContent += `${itemName} x${item.quantity} ₱${(item.price * item.quantity).toFixed(2)}\n`;
@@ -1162,7 +1541,20 @@ TYPE: ${receipt.orderType === 'dine-in' ? 'DINE IN' : 'TAKE OUT'}
 
         receiptContent += `------------
 SUBTOTAL: ₱${receipt.subtotal.toFixed(2)}
-TOTAL: ₱${receipt.total.toFixed(2)}
+`;
+
+        if (receipt.paymentMethod === 'cash') {
+            receiptContent += `CASH: ₱${receipt.cashAmount?.toFixed(2) || '0.00'}
+CHANGE: ₱${receipt.change?.toFixed(2) || '0.00'}
+`;
+        } else if (receipt.paymentMethod === 'e-wallet') {
+            receiptContent += `PAYMENT: E-WALLET
+REF: ${receipt.referenceNumber || 'N/A'}
+CHANGE: ₱0.00
+`;
+        }
+
+        receiptContent += `TOTAL: ₱${receipt.total.toFixed(2)}
 ------------
 `;
 
@@ -1175,7 +1567,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
         return receiptContent.trim();
     };
 
-    // Function to print receipt using connected Bluetooth printer - UPDATED FOR LARGE RECEIPTS
     const handlePrintReceipt = async () => {
         console.log('🖨️ Starting print process...');
 
@@ -1207,14 +1598,12 @@ TOTAL: ₱${receipt.total.toFixed(2)}
         }
     };
 
-    // Function to send data to Bluetooth printer - UPDATED WITH CHUNKING FOR LARGE RECEIPTS
     const sendToBluetoothPrinter = async (data: string) => {
         try {
             if (!bluetoothConnection) {
                 throw new Error('No Bluetooth connection available');
             }
 
-            // Get the Bluetooth service instance from storage
             const syncService = OfflineSyncService.getInstance();
             const bluetoothService = await syncService.getItem('bluetoothService');
 
@@ -1232,7 +1621,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                 deviceName: bluetoothDeviceName
             });
 
-            // IMPORTANT: Check if BleManager is ready
             try {
                 await BleManager.checkState();
                 console.log('✅ BleManager is ready');
@@ -1242,16 +1630,14 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                 console.log('✅ BleManager started');
             }
 
-            // Thermal printer commands for ESC/POS
-            const initializePrinter = [0x1B, 0x40]; // Initialize
-            const textNormal = [0x1B, 0x21, 0x00]; // Normal text
-            const centerAlign = [0x1B, 0x61, 0x01]; // Center alignment
-            const leftAlign = [0x1B, 0x61, 0x00]; // Left alignment
-            const lineFeed = [0x0A]; // Line feed
-            const paperCut = [0x1D, 0x56, 0x41, 0x10]; // Paper cut
+            const initializePrinter = [0x1B, 0x40];
+            const textNormal = [0x1B, 0x21, 0x00];
+            const centerAlign = [0x1B, 0x61, 0x01];
+            const leftAlign = [0x1B, 0x61, 0x00];
+            const lineFeed = [0x0A];
+            const paperCut = [0x1D, 0x56, 0x41, 0x10];
 
-            // Split data into chunks to avoid buffer overflow
-            const chunkSize = 100; // Adjust based on your printer's capacity
+            const chunkSize = 100;
             const dataChunks = [];
 
             for (let i = 0; i < data.length; i += chunkSize) {
@@ -1260,15 +1646,12 @@ TOTAL: ₱${receipt.total.toFixed(2)}
 
             console.log(`📄 Data split into ${dataChunks.length} chunks`);
 
-            // Convert text to bytes
             const convertToBytes = (text: string): number[] => {
                 return Array.from(new TextEncoder().encode(text));
             };
 
-            // Build print data in chunks
             const printChunks = [];
 
-            // First chunk: Initialize printer and header
             printChunks.push([
                 ...initializePrinter,
                 ...centerAlign,
@@ -1276,7 +1659,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                 ...lineFeed
             ]);
 
-            // Middle chunks: Continue with left alignment
             for (let i = 1; i < dataChunks.length - 1; i++) {
                 printChunks.push([
                     ...leftAlign,
@@ -1285,7 +1667,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                 ]);
             }
 
-            // Last chunk: Final content and paper cut
             printChunks.push([
                 ...leftAlign,
                 ...convertToBytes(dataChunks[dataChunks.length - 1]),
@@ -1295,7 +1676,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
 
             console.log(`🖨️ Sending ${printChunks.length} print chunks`);
 
-            // Send chunks with delays between them - FIRST COPY
             for (let i = 0; i < printChunks.length; i++) {
                 const chunk = printChunks[i];
                 console.log(`📦 Sending chunk ${i + 1}/${printChunks.length}, size: ${chunk.length} bytes`);
@@ -1308,19 +1688,16 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                     chunk.length
                 );
 
-                // Add delay between chunks to prevent buffer overflow
                 if (i < printChunks.length - 1) {
-                    await new Promise(resolve => setTimeout(resolve, 100)); // 100ms delay
+                    await new Promise(resolve => setTimeout(resolve, 100));
                 }
             }
 
             console.log('✅ First copy printed successfully');
             Alert.alert('Print Success', 'First copy printed! Printing second copy...');
 
-            // Wait a bit then print SECOND COPY
             await new Promise(resolve => setTimeout(resolve, 1500));
 
-            // Repeat for second copy
             for (let i = 0; i < printChunks.length; i++) {
                 const chunk = printChunks[i];
 
@@ -1332,7 +1709,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                     chunk.length
                 );
 
-                // Add delay between chunks
                 if (i < printChunks.length - 1) {
                     await new Promise(resolve => setTimeout(resolve, 100));
                 }
@@ -1526,7 +1902,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                     activeNav="pos"
                 />
                 <ThemedView style={styles.content}>
-                    {/* ORDER TYPE SELECTION - ONLY SHOW WHEN NO ORDER TYPE SELECTED */}
                     {!orderType && (
                         <ThemedView style={styles.menuSection}>
                             <ThemedView style={styles.orderTypeContainer}>
@@ -1557,11 +1932,9 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                         </ThemedView>
                     )}
 
-                    {/* MENU HEADER AND CONTENT - ONLY SHOW WHEN ORDER TYPE IS SELECTED */}
                     {orderType && (
                         <ThemedView style={styles.menuSection2}>
                             <ThemedView style={styles.menuHeader}>
-                                {/* Order Type Indicator */}
                                 <ThemedView style={styles.orderTypeIndicator}>
                                     <ThemedText style={styles.orderTypeLabel}>
                                         Order Type:
@@ -1610,7 +1983,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                                     </TouchableOpacity>
                                 </ThemedView>
 
-                                {/* Simple Cup Counter - Only show for take-out orders */}
                                 {orderType === 'take-out' && cupCount > 0 && (
                                     <ThemedView style={styles.cupCounterContainer}>
                                         <Feather name="coffee" size={16} color="#874E3B" />
@@ -1622,70 +1994,73 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                             </ThemedView>
 
                             <ScrollView
-                                horizontal
-                                showsHorizontalScrollIndicator={false}
-                                style={styles.categoriesContainer}
-                                contentContainerStyle={styles.categoriesContent}
-                            >
-                                {categories.map((category, index) => (
-                                    <TouchableOpacity
-                                        key={`${category.id}-${index}`}
-                                        style={[
-                                            styles.categoryCard,
-                                            selectedCategory === category.name && styles.categoryCardActive
-                                        ]}
-                                        onPress={() => setSelectedCategory(category.name)}
-                                    >
-                                        {category.id !== 'all' && (
-                                            <ThemedView style={[
-                                                styles.categoryModeIndicator,
-                                                category.isOffline ? styles.sentMode : styles.deliveredMode
-                                            ]}>
-                                                <Feather
-                                                    name="check"
-                                                    size={8}
-                                                    color={category.isOffline ? "#666" : "#FFF"}
-                                                />
-                                                {!category.isOffline && (
-                                                    <Feather
-                                                        name="check"
-                                                        size={8}
-                                                        color="#FFF"
-                                                        style={styles.deliveredCheck}
-                                                    />
-                                                )}
-                                            </ThemedView>
-                                        )}
+    horizontal
+    showsHorizontalScrollIndicator={false}
+    style={styles.categoriesContainer}
+    contentContainerStyle={styles.categoriesContent}
+>
+    {categories.map((category, index) => {
+        // ✅ KINI NGA LINE ANG MO-HIDE SA "ALL" SA UI
+        if (category.id === 'all') return null;
 
-                                        <Feather
-                                            name={(category.icon || 'folder') as any}
-                                            size={28}
-                                            color={selectedCategory === category.name ? '#FFFEEA' : '#874E3B'}
-                                            style={styles.categoryIcon}
-                                        />
+        return (
+            <TouchableOpacity
+                key={`${category.id}-${index}`}
+                style={[
+                    styles.categoryCard,
+                    selectedCategory === category.name && styles.categoryCardActive
+                ]}
+                onPress={() => setSelectedCategory(category.name)}
+            >
+                <ThemedView style={[
+                    styles.categoryModeIndicator,
+                    category.isOffline ? styles.sentMode : styles.deliveredMode
+                ]}>
+                    <Feather
+                        name="check"
+                        size={8}
+                        color={category.isOffline ? "#666" : "#FFF"}
+                    />
+                    {!category.isOffline && (
+                        <Feather
+                            name="check"
+                            size={8}
+                            color="#FFF"
+                            style={styles.deliveredCheck}
+                        />
+                    )}
+                </ThemedView>
 
-                                        <Text
-                                            style={[
-                                                styles.categoryName,
-                                                selectedCategory === category.name && styles.categoryNameActive
-                                            ]}
-                                            numberOfLines={2}
-                                            ellipsizeMode="tail"
-                                        >
-                                            {category.name}
-                                        </Text>
+                <Feather
+                    name={(category.icon || 'folder') as any}
+                    size={28}
+                    color={selectedCategory === category.name ? '#FFFEEA' : '#874E3B'}
+                    style={styles.categoryIcon}
+                />
 
-                                        {category.items_count !== undefined && category.items_count > 0 && category.id !== 'all' && (
-                                            <Text style={[
-                                                styles.categoryCount,
-                                                selectedCategory === category.name && styles.categoryCountActive
-                                            ]}>
-                                                {category.items_count}
-                                            </Text>
-                                        )}
-                                    </TouchableOpacity>
-                                ))}
-                            </ScrollView>
+                <Text
+                    style={[
+                        styles.categoryName,
+                        selectedCategory === category.name && styles.categoryNameActive
+                    ]}
+                    numberOfLines={2}
+                    ellipsizeMode="tail"
+                >
+                    {category.name}
+                </Text>
+
+                {category.items_count !== undefined && category.items_count > 0 && (
+                    <Text style={[
+                        styles.categoryCount,
+                        selectedCategory === category.name && styles.categoryCountActive
+                    ]}>
+                        {category.items_count}
+                    </Text>
+                )}
+            </TouchableOpacity>
+        );
+    })}
+</ScrollView>
 
                             <ScrollView style={styles.menuList}>
                                 {renderMenuItems()}
@@ -1695,7 +2070,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                 </ThemedView>
             </ImageBackground>
 
-            {/* Order Summary Modal - Using extracted component with notes props */}
             <OrderSummaryModal 
                 visible={isOrderSummaryVisible}
                 onClose={() => setIsOrderSummaryVisible(false)}
@@ -1711,11 +2085,22 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                 loading={loading}
                 isProcessingOrder={isProcessingOrder}
                 isBluetoothConnected={isBluetoothConnected}
-                notes={notes}           // ADDED: pass notes
-                setNotes={setNotes}     // ADDED: pass setNotes
+                notes={notes}
+                setNotes={setNotes}
+                paymentMethod={paymentMethod}
+                setPaymentMethod={setPaymentMethod}
+                cashAmount={cashAmount}
+                setCashAmount={setCashAmount}
+                change={change}
+                setChange={setChange}
+                referenceNumber={referenceNumber}
+                setReferenceNumber={setReferenceNumber}
+                isPaymentModalVisible={isPaymentModalVisible}
+                setIsPaymentModalVisible={setIsPaymentModalVisible}
+                tempPaymentInput={tempPaymentInput}
+                setTempPaymentInput={setTempPaymentInput}
             />
 
-            {/* PROCESSING MODAL */}
             {isProcessingOrder && (
                 <ThemedView style={styles.processingOverlay}>
                     <ThemedView style={styles.processingModal}>
@@ -1733,7 +2118,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
             {showReceiptModal && currentReceipt && (
                 <ThemedView style={styles.modalOverlay}>
                     <ThemedView style={styles.receiptModal}>
-                        {/* RECEIPT HEADER */}
                         <ThemedView style={styles.receiptHeader}>
                             <ThemedText style={styles.receiptTitle}>THE KAPE SPOT</ThemedText>
                             <ThemedText style={styles.receiptSubtitle}>THANK YOU FOR VISIT</ThemedText>
@@ -1743,7 +2127,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                             <ThemedText style={styles.separatorText}>-----------------------</ThemedText>
                         </ThemedView>
 
-                        {/* ORDER DETAILS */}
                         <ThemedView style={styles.receiptSection}>
                             <ThemedView style={styles.receiptRow}>
                                 <ThemedText style={styles.receiptLabel}>Name:</ThemedText>
@@ -1771,7 +2154,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                                     {currentReceipt.orderType === 'dine-in' ? 'DINE IN' : 'TAKE OUT'}
                                 </ThemedText>
                             </ThemedView>
-                            {/* ADDED: Show notes on receipt modal */}
                             {currentReceipt.notes && currentReceipt.notes.trim() !== '' && (
                                 <ThemedView style={styles.receiptRow}>
                                     <ThemedText style={styles.receiptLabel}>Notes:</ThemedText>
@@ -1786,7 +2168,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                             <ThemedText style={styles.separatorText}>-----------------------</ThemedText>
                         </ThemedView>
 
-                        {/* ORDER ITEMS - SCROLLABLE */}
                         <ScrollView style={styles.receiptItemsScroll}>
                             <ThemedView style={styles.receiptItemHeader}>
                                 <Text style={[styles.itemHeaderText, styles.itemNameHeader]}>Item</Text>
@@ -1813,7 +2194,6 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                             <ThemedText style={styles.separatorText}>-----------------------</ThemedText>
                         </ThemedView>
 
-                        {/* TOTALS */}
                         <ThemedView style={styles.receiptTotal}>
                             <ThemedView style={styles.totalRow}>
                                 <ThemedText style={styles.totalLabel}>Sub Total:</ThemedText>
@@ -1823,9 +2203,26 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                                 <ThemedText style={styles.totalLabel}>Amount Due:</ThemedText>
                                 <ThemedText style={styles.grandTotalValue}>₱{currentReceipt.total.toFixed(2)}</ThemedText>
                             </ThemedView>
+                            {currentReceipt.paymentMethod === 'cash' && (
+                                <>
+                                    <ThemedView style={styles.totalRow}>
+                                        <ThemedText style={styles.totalLabel}>Cash:</ThemedText>
+                                        <ThemedText style={styles.totalValue}>₱{currentReceipt.cashAmount?.toFixed(2)}</ThemedText>
+                                    </ThemedView>
+                                    <ThemedView style={styles.totalRow}>
+                                        <ThemedText style={styles.totalLabel}>Change:</ThemedText>
+                                        <ThemedText style={styles.totalValue}>₱{currentReceipt.change?.toFixed(2)}</ThemedText>
+                                    </ThemedView>
+                                </>
+                            )}
+                            {currentReceipt.paymentMethod === 'e-wallet' && (
+                                <ThemedView style={styles.totalRow}>
+                                    <ThemedText style={styles.totalLabel}>Ref #:</ThemedText>
+                                    <ThemedText style={styles.totalValue}>{currentReceipt.referenceNumber}</ThemedText>
+                                </ThemedView>
+                            )}
                         </ThemedView>
 
-                        {/* CUPS USED - ONLY FOR TAKE OUT */}
                         {currentReceipt.orderType === 'take-out' && currentReceipt.cupsUsed && currentReceipt.cupsUsed > 0 && (
                             <ThemedView style={styles.cupsUsedSection}>
                                 <ThemedText style={styles.cupsUsedText}>
@@ -1834,12 +2231,10 @@ TOTAL: ₱${receipt.total.toFixed(2)}
                             </ThemedView>
                         )}
 
-                        {/* THANK YOU MESSAGE */}
                         <ThemedView style={styles.thankYouSection}>
                             <ThemedText style={styles.thankYouText}>Thank you for your order!</ThemedText>
                         </ThemedView>
 
-                        {/* ACTIONS */}
                         <ThemedView style={styles.receiptActions}>
                             <TouchableOpacity
                                 style={[
@@ -1987,8 +2382,8 @@ const styles = StyleSheet.create({
         flex: 1,
         justifyContent: 'center',
         alignItems: 'center',
-        paddingVertical: 60,
-        minHeight: 250,
+        paddingVertical: 30,
+        minHeight: 100,
         borderWidth: 1,
         borderColor: '#854442',
         borderRadius: 12,
@@ -1998,7 +2393,6 @@ const styles = StyleSheet.create({
         width: '90%',
         height: '80%',
         maxWidth: 500,
-        maxHeight: '75%',
         backgroundColor: '#DFCCAF',
         borderRadius: 12,
         padding: 16,
@@ -2009,6 +2403,11 @@ const styles = StyleSheet.create({
         shadowOpacity: 0.3,
         shadowRadius: 8,
         elevation: 10,
+        display: 'flex',
+        flexDirection: 'column',
+    },
+    modalScrollContent: {
+        flex: 1,
     },
     modalTitleContainer: {
         flexDirection: 'row',
@@ -2095,7 +2494,6 @@ const styles = StyleSheet.create({
         flex: 1,
         textAlign: 'right',
     },
-    // ADDED: notes value style
     notesValue: {
         fontSize: 8,
         color: '#555',
@@ -2202,6 +2600,174 @@ const styles = StyleSheet.create({
         fontWeight: 'bold',
         color: '#874E3B',
     },
+    // ============ NEW PAYMENT STYLES ============
+    paymentButtonsRow: {
+        flexDirection: 'row',
+        gap: 8,
+        marginTop: 8,
+        marginBottom: 8,
+        backgroundColor: 'transparent',
+    },
+    paymentButton: {
+        flex: 1,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 6,
+        paddingVertical: 10,
+        borderRadius: 8,
+        borderWidth: 2,
+        borderColor: '#854442',
+        backgroundColor: '#F5E6D3',
+    },
+    paymentButtonActive: {
+        backgroundColor: '#854442',
+        borderColor: '#854442',
+    },
+    paymentButtonText: {
+        fontSize: 13,
+        fontWeight: 'bold',
+        color: '#854442',
+    },
+    paymentButtonTextActive: {
+        color: '#FFFEEA',
+    },
+    selectedPaymentInfo: {
+        backgroundColor: 'rgba(255, 254, 234, 0.95)',
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 6,
+        marginBottom: 6,
+        borderWidth: 1,
+        borderColor: '#D4A574',
+        alignItems: 'center',
+    },
+    selectedPaymentText: {
+        fontSize: 14,
+        color: '#874E3B',
+        fontWeight: 'bold',
+    },
+    changeRow: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginTop: 1,
+        paddingTop: 4,
+        borderTopWidth: 1,
+        borderTopColor: '#DFCCAF',
+        backgroundColor: '#DFCCAF',
+    },
+    changeLabel: {
+        fontSize: 18,
+        fontWeight: 'bold',
+        color: '#874E3B',
+    },
+    changeValue: {
+        fontSize: 25,
+        fontWeight: 'bold',
+        color: '#874E3B',
+    },
+    // ✅ NEW: PAYMENT POP-UP MODAL STYLES
+    paymentModalOverlay: {
+        flex: 1,
+        backgroundColor: 'rgba(0, 0, 0, 0.6)',
+        justifyContent: 'center',
+        alignItems: 'center',
+    },
+    paymentModalContainer: {
+        width: '80%',
+        maxWidth: 350,
+        backgroundColor: '#FFFEEA',
+        borderRadius: 12,
+        padding: 20,
+        borderWidth: 2,
+        borderColor: '#854442',
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 4 },
+        shadowOpacity: 0.3,
+        shadowRadius: 8,
+        elevation: 10,
+    },
+    paymentModalTitle: {
+        fontSize: 18,
+        fontWeight: 'bold',
+        color: '#854442',
+        textAlign: 'center',
+        marginBottom: 16,
+        fontFamily: 'LobsterTwoItalic',
+    },
+    paymentModalLabel: {
+        fontSize: 14,
+        fontWeight: '700',
+        color: '#874E3B',
+        marginBottom: 6,
+    },
+    paymentModalInput: {
+        backgroundColor: 'rgba(255, 255, 255, 0.8)',
+        borderWidth: 2,
+        borderColor: '#854442',
+        borderRadius: 8,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        fontSize: 18,
+        color: '#854442',
+        marginBottom: 12,
+    },
+    paymentModalPreview: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        backgroundColor: '#DFCCAF',
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderRadius: 6,
+        marginBottom: 12,
+        borderWidth: 1,
+        borderColor: '#D4A574',
+    },
+    paymentModalPreviewLabel: {
+        fontSize: 14,
+        fontWeight: 'bold',
+        color: '#874E3B',
+    },
+    paymentModalPreviewValue: {
+        fontSize: 20,
+        fontWeight: 'bold',
+        color: '#874E3B',
+    },
+    paymentModalButtons: {
+        flexDirection: 'row',
+        gap: 10,
+        marginTop: 4,
+        backgroundColor: 'transparent',
+    },
+    paymentModalCancelButton: {
+        flex: 1,
+        backgroundColor: '#E8D8C8',
+        paddingVertical: 12,
+        borderRadius: 8,
+        alignItems: 'center',
+        borderWidth: 1,
+        borderColor: '#854442',
+    },
+    paymentModalCancelText: {
+        color: '#874E3B',
+        fontSize: 16,
+        fontWeight: 'bold',
+    },
+    paymentModalOkButton: {
+        flex: 1,
+        backgroundColor: '#854442',
+        paddingVertical: 12,
+        borderRadius: 8,
+        alignItems: 'center',
+    },
+    paymentModalOkText: {
+        color: '#FFFEEA',
+        fontSize: 16,
+        fontWeight: 'bold',
+    },
+    // ============ END NEW PAYMENT STYLES ============
     cupsUsedSection: {
         alignItems: 'center',
         marginBottom: 6,
@@ -2332,10 +2898,8 @@ const styles = StyleSheet.create({
         marginRight: 4,
     },
     totalsSection: {
-        borderTopWidth: 2,
         borderTopColor: '#874E3B',
-        marginBottom: 12,
-        backgroundColor: '#874E3B',
+        backgroundColor: 'transparent',
     },
     grandTotal: {
         borderTopWidth: 1,
@@ -2353,6 +2917,7 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         gap: 8,
         backgroundColor: 'transparent',
+        marginTop: 'auto',
     },
     cancelButton: {
         flex: 1,
@@ -2810,7 +3375,6 @@ const styles = StyleSheet.create({
         marginBottom: 1,
         backgroundColor: "transparent",
     },
-    // ADDED: notes input container style
     notesInputContainer: {
         flexDirection: 'column',
         marginBottom: 5,
@@ -2834,7 +3398,6 @@ const styles = StyleSheet.create({
         fontSize: 16,
         color: '#854442',
     },
-    // ADDED: notes input style
     notesInput: {
         backgroundColor: 'rgba(255, 254, 234, 0.95)',
         borderWidth: 2,
@@ -2998,5 +3561,10 @@ const styles = StyleSheet.create({
     changeOrderTypeButton: {
         marginLeft: 4,
         padding: 2,
+    },
+    orderListContainer: { 
+        marginBottom: 12,
+        minHeight: 150,
+        backgroundColor: 'transparent'
     },
 });

@@ -39,9 +39,9 @@ import {
 } from 'firebase/firestore';
 import { app } from '@/lib/firebase-config';
 import * as FileSystem from 'expo-file-system';
-import BleManager from 'react-native-ble-manager';
-import ReactNativeBlobUtil from 'react-native-blob-util'; // ADD THIS IMPORT FOR EXPORT
 import * as Sharing from 'expo-sharing';
+import BleManager from 'react-native-ble-manager';
+import ReactNativeBlobUtil from 'react-native-blob-util'; 
 
 interface OrderData {
     orderId: string;
@@ -89,36 +89,52 @@ interface BluetoothConnection {
     connectedAt: string | null;
 }
 
-const { width } = Dimensions.get('window');
+const { width, height } = Dimensions.get('window');
 const CHART_WIDTH = (width - 100) / 2;
 const CHART_HEIGHT = 180;
 
-// Simple Bar Chart Component
-const SimpleBarChart = ({ data, labels, color = '#874E3B', title }: { data: number[], labels: string[], color?: string, title: string }) => {
+// Simple Bar Chart Component (supports both small and expanded mode)
+const SimpleBarChart = ({ 
+    data, 
+    labels, 
+    color = '#874E3B', 
+    title, 
+    expanded = false 
+}: { 
+    data: number[], 
+    labels: string[], 
+    color?: string, 
+    title: string, 
+    expanded?: boolean 
+}) => {
     const maxValue = Math.max(...data, 1);
-    const barWidth = (CHART_WIDTH - 40) / data.length;
+    
+    // Adjust size based on expanded mode
+    const chartWidth = expanded ? width - 80 : CHART_WIDTH;
+    const chartHeight = expanded ? height * 0.45 : CHART_HEIGHT;
+    const barWidth = (chartWidth - 40) / data.length;
 
     return (
-        <View style={styles.chartWrapper}>
-            <ThemedText style={styles.chartMiniTitle}>{title}</ThemedText>
-            <Svg width={CHART_WIDTH} height={CHART_HEIGHT}>
-                <SvgText x="10" y="15" fontSize="8" fill="#5A3921">₱{maxValue}</SvgText>
-                <SvgText x="10" y={CHART_HEIGHT / 2} fontSize="8" fill="#5A3921">₱{Math.round(maxValue / 2)}</SvgText>
-                <SvgText x="10" y={CHART_HEIGHT - 5} fontSize="8" fill="#5A3921">₱0</SvgText>
+        <View style={expanded ? styles.chartWrapperExpanded : styles.chartWrapper}>
+            {!expanded && <ThemedText style={styles.chartMiniTitle}>{title}</ThemedText>}
+            <Svg width={chartWidth} height={chartHeight}>
+                <SvgText x="10" y="15" fontSize={expanded ? "12" : "8"} fill="#5A3921">₱{maxValue}</SvgText>
+                <SvgText x="10" y={chartHeight / 2} fontSize={expanded ? "12" : "8"} fill="#5A3921">₱{Math.round(maxValue / 2)}</SvgText>
+                <SvgText x="10" y={chartHeight - 5} fontSize={expanded ? "12" : "8"} fill="#5A3921">₱0</SvgText>
 
                 <Line
                     x1="30"
                     y1="0"
                     x2="30"
-                    y2={CHART_HEIGHT}
+                    y2={chartHeight}
                     stroke="#E8D8C8"
                     strokeWidth="1"
                 />
 
                 {data.map((value, index) => {
-                    const barHeight = (value / maxValue) * (CHART_HEIGHT - 40);
+                    const barHeight = (value / maxValue) * (chartHeight - 40);
                     const x = 40 + (index * barWidth);
-                    const y = CHART_HEIGHT - 20 - barHeight;
+                    const y = chartHeight - 20 - barHeight;
 
                     return (
                         <G key={index}>
@@ -128,12 +144,13 @@ const SimpleBarChart = ({ data, labels, color = '#874E3B', title }: { data: numb
                                 width={barWidth - 6}
                                 height={barHeight}
                                 fill={color}
-                                rx={3}
+                                rx={expanded ? 6 : 3}
                             />
                             <SvgText
                                 x={x + (barWidth - 6) / 2}
                                 y={y - 5}
-                                fontSize="8"
+                                fontSize={expanded ? "14" : "8"}
+                                fontWeight="bold"
                                 fill="#5A3921"
                                 textAnchor="middle"
                             >
@@ -141,8 +158,8 @@ const SimpleBarChart = ({ data, labels, color = '#874E3B', title }: { data: numb
                             </SvgText>
                             <SvgText
                                 x={x + (barWidth - 6) / 2}
-                                y={CHART_HEIGHT - 5}
-                                fontSize="8"
+                                y={chartHeight - 5}
+                                fontSize={expanded ? "14" : "8"}
                                 fill="#5A3921"
                                 textAnchor="middle"
                             >
@@ -196,7 +213,6 @@ export default function SalesExpenseScreen() {
     const [orders, setOrders] = useState<OrderData[]>([]);
     const [loading, setLoading] = useState(false);
     const [isOnlineMode, setIsOnlineMode] = useState<boolean>(false);
-    const [timeFilter, setTimeFilter] = useState<'day' | 'week' | 'month' | 'year'>('week');
     const [salesData, setSalesData] = useState<SalesData[]>([]);
     const [modalVisible, setModalVisible] = useState(false);
     const [savingExpense, setSavingExpense] = useState(false);
@@ -205,12 +221,13 @@ export default function SalesExpenseScreen() {
     const [allExpenses, setAllExpenses] = useState<ExpenseDocument[]>([]);
     const [loadingExpenses, setLoadingExpenses] = useState(false);
     const [exportingExpenses, setExportingExpenses] = useState(false);
-    const [overallTotals, setOverallTotals] = useState({
-        today: 0,
-        week: 0,
-        month: 0,
-        year: 0
-    });
+    
+    // TODAY TOTAL
+    const [todayTotal, setTodayTotal] = useState(0);
+    
+    // EXPANDED CHART STATE
+    const [expandedChart, setExpandedChart] = useState<'sales' | 'orders' | null>(null);
+    
     const [isBluetoothConnected, setIsBluetoothConnected] = useState<boolean>(false);
     const [bluetoothDeviceName, setBluetoothDeviceName] = useState<string>('');
     const [bluetoothConnection, setBluetoothConnection] = useState<BluetoothConnection | null>(null);
@@ -221,36 +238,82 @@ export default function SalesExpenseScreen() {
     // Initialize Firebase
     const db = getFirestore(app);
 
-    // Real-time Firebase listener for sales data and overall totals
+    // ==========================================
+    // MIDNIGHT AUTO-RESET TIMER LOGIC
+    // ==========================================
+    useEffect(() => {
+        let timer: ReturnType<typeof setTimeout>;
+
+        const scheduleMidnightReset = () => {
+            const now = new Date();
+            const midnight = new Date(
+                now.getFullYear(),
+                now.getMonth(),
+                now.getDate() + 1,
+                0, 0, 0, 0
+            );
+            
+            const msUntilMidnight = midnight.getTime() - now.getTime();
+
+            timer = setTimeout(() => {
+                setTodayTotal(0);
+                setSalesData([]);
+                setOrders([]);
+                
+                setTimeout(() => {
+                    loadOrders();
+                    scheduleMidnightReset();
+                }, 2000);
+                
+            }, msUntilMidnight);
+        };
+
+        scheduleMidnightReset();
+
+        return () => {
+            if (timer) clearTimeout(timer);
+        };
+    }, []);
+
+    // ==========================================
+    // CHECK DATE CHANGE ON FOCUS
+    // ==========================================
+    const [lastCheckDate, setLastCheckDate] = useState<string>(new Date().toDateString());
+
+    useFocusEffect(
+        React.useCallback(() => {
+            const currentDate = new Date().toDateString();
+            
+            if (currentDate !== lastCheckDate) {
+                setTodayTotal(0);
+                setSalesData([]);
+                setOrders([]);
+                setLastCheckDate(currentDate);
+            }
+            
+            loadOrders();
+            checkFirebaseData();
+        }, [lastCheckDate])
+    );
+
+    // Real-time Firebase listener for sales data and today's total
     useEffect(() => {
         const setupRealTimeSalesListener = async () => {
             try {
                 const connectionMode = await getConnectionMode();
 
                 if (connectionMode === 'online') {
-                    console.log('👂 Setting up real-time Firebase sales listener for ALL orders...');
-
                     const ordersCollection = collection(db, 'orders');
                     const ordersQuery = query(
                         ordersCollection,
                         orderBy('timestamp', 'desc')
                     );
 
-                    // Real-time listener for sales
                     const unsubscribe = onSnapshot(ordersQuery, (snapshot) => {
-                        console.log('🔄 Real-time sales update received from Firebase');
-
                         const firebaseOrders: OrderData[] = [];
 
                         snapshot.forEach((doc) => {
                             const data = doc.data();
-                            console.log(`📊 Processing order:`, {
-                                orderId: data.orderId,
-                                status: data.status,
-                                customerName: data.customerName,
-                                total: data.total
-                            });
-
                             const order: OrderData = {
                                 orderId: data.orderId || doc.id,
                                 customerName: data.customerName || 'Unknown Customer',
@@ -261,38 +324,25 @@ export default function SalesExpenseScreen() {
                                 status: data.status || 'paid',
                                 firebaseId: doc.id
                             };
-
                             firebaseOrders.push(order);
                         });
 
-                        // Check if there's data in Firebase
                         const hasData = firebaseOrders.length > 0;
                         setHasFirebaseData(hasData);
 
-                        // Filter only paid orders for sales calculations
                         const paidOrders = firebaseOrders.filter(order => order.status === 'paid');
 
-                        // Update state with new data
                         setOrders(paidOrders);
                         processSalesData(paidOrders);
-                        calculateOverallTotals(paidOrders);
+                        calculateTodayTotal(paidOrders);
                         setLastUpdate(new Date().toLocaleTimeString());
-                        console.log('✅ Real-time sales updated:', {
-                            totalOrders: firebaseOrders.length,
-                            paidOrders: paidOrders.length,
-                            hasFirebaseData: hasData
-                        });
                     });
 
-                    // Cleanup listener on unmount
                     return () => unsubscribe();
                 } else {
-                    // Offline mode - load from local storage
                     loadOrders();
                 }
             } catch (error) {
-                console.log('❌ Real-time sales listener error:', error);
-                // Fallback to local storage
                 loadOrders();
             }
         };
@@ -307,18 +357,13 @@ export default function SalesExpenseScreen() {
                 const connectionMode = await getConnectionMode();
 
                 if (connectionMode === 'online') {
-                    console.log('👂 Setting up real-time Firebase expenses listener...');
-
                     const expensesCollection = collection(db, 'expenses');
                     const expensesQuery = query(
                         expensesCollection,
                         orderBy('timestamp', 'desc')
                     );
 
-                    // Real-time listener for expenses
                     const unsubscribe = onSnapshot(expensesQuery, (snapshot) => {
-                        console.log('🔄 Real-time expenses update received from Firebase');
-
                         const expensesData: ExpenseDocument[] = snapshot.docs.map(doc => {
                             const data = doc.data();
                             return {
@@ -330,12 +375,9 @@ export default function SalesExpenseScreen() {
                             };
                         });
 
-                        // Update state with new data
                         setAllExpenses(expensesData);
-                        console.log('✅ Real-time expenses updated:', expensesData.length);
                     });
 
-                    // Cleanup listener on unmount
                     return () => unsubscribe();
                 }
             } catch (error) {
@@ -364,7 +406,6 @@ export default function SalesExpenseScreen() {
                     setBluetoothConnection(null);
                 }
             } catch (error) {
-                console.error('Error checking Bluetooth connection:', error);
                 setIsBluetoothConnected(false);
                 setBluetoothDeviceName('');
                 setBluetoothConnection(null);
@@ -372,12 +413,9 @@ export default function SalesExpenseScreen() {
         };
 
         checkBluetoothConnection();
-
         const intervalId = setInterval(checkBluetoothConnection, 3000);
 
-        return () => {
-            clearInterval(intervalId);
-        };
+        return () => clearInterval(intervalId);
     }, []);
 
     const getConnectionMode = async (): Promise<'online' | 'offline'> => {
@@ -387,7 +425,6 @@ export default function SalesExpenseScreen() {
             setIsOnlineMode(isOnline);
             return mode;
         } catch (error) {
-            console.log('❌ Error checking connection mode:', error);
             setIsOnlineMode(false);
             return 'offline';
         }
@@ -423,7 +460,6 @@ export default function SalesExpenseScreen() {
                 setAllExpenses(expensesData);
             }
         } catch (error) {
-            console.error('❌ Error loading expenses:', error);
             Alert.alert('Error', 'Failed to load expenses');
             setAllExpenses([]);
         } finally {
@@ -431,67 +467,32 @@ export default function SalesExpenseScreen() {
         }
     };
 
-    // Function to open expenses view modal
     const openExpensesModal = async () => {
         await loadAllExpenses();
         setExpensesModalVisible(true);
     };
 
-    // Function to close expenses view modal
     const closeExpensesModal = () => {
         setExpensesModalVisible(false);
     };
 
-    // Calculate total of all expenses
     const getAllExpensesTotal = () => {
         return allExpenses.reduce((total, doc) => total + doc.total, 0);
     };
 
-    // Calculate overall totals for different time periods - UPDATED FOR REAL-TIME
-    const calculateOverallTotals = (allOrders: OrderData[]) => {
+    const calculateTodayTotal = (allOrders: OrderData[]) => {
         const now = new Date();
-
-        // Today - from start of day to now
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const tomorrowStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+
         const todayTotal = allOrders
             .filter(order => {
                 const orderDate = new Date(order.timestamp);
-                return orderDate >= todayStart;
+                return orderDate >= todayStart && orderDate < tomorrowStart;
             })
             .reduce((total, order) => total + order.total, 0);
 
-        // This Week - last 7 days
-        const weekStart = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        const weekTotal = allOrders
-            .filter(order => new Date(order.timestamp) >= weekStart)
-            .reduce((total, order) => total + order.total, 0);
-
-        // This Month - from start of current month
-        const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-        const monthTotal = allOrders
-            .filter(order => new Date(order.timestamp) >= monthStart)
-            .reduce((total, order) => total + order.total, 0);
-
-        // This Year - from start of current year
-        const yearStart = new Date(now.getFullYear(), 0, 1);
-        const yearTotal = allOrders
-            .filter(order => new Date(order.timestamp) >= yearStart)
-            .reduce((total, order) => total + order.total, 0);
-
-        console.log('📊 Overall Totals Calculated:', {
-            today: todayTotal,
-            week: weekTotal,
-            month: monthTotal,
-            year: yearTotal,
-            ordersCount: allOrders.length
-        });
-
-        setOverallTotals({
-            today: todayTotal,
-            week: weekTotal,
-            month: monthTotal,
-            year: yearTotal
-        });
+        setTodayTotal(todayTotal);
     };
 
     const loadOrders = async () => {
@@ -503,18 +504,10 @@ export default function SalesExpenseScreen() {
             let allOrders: OrderData[] = [];
 
             if (connectionMode === 'offline') {
-                // Load from local storage - ALL ORDERS but filter for PAID only
-                console.log('📱 Loading sales data from local storage...');
                 const localOrders = await syncService.getPendingReceipts();
                 allOrders = localOrders.filter(order => order.status === 'paid');
-                console.log('📱 Local sales data loaded:', allOrders.length);
-
-                setHasFirebaseData(false); // Offline mode, no Firebase data
-
+                setHasFirebaseData(false);
             } else {
-                // Online mode - manual refresh as backup to real-time listener
-                console.log('🔥 Online mode - Manual refresh as backup...');
-
                 try {
                     const ordersCollection = collection(db, 'orders');
                     const ordersQuery = query(
@@ -526,13 +519,6 @@ export default function SalesExpenseScreen() {
 
                     const firebaseOrders: OrderData[] = ordersSnapshot.docs.map(doc => {
                         const data = doc.data();
-                        console.log('🔥 Loading order from Firebase:', {
-                            orderId: data.orderId,
-                            status: data.status,
-                            customerName: data.customerName,
-                            total: data.total
-                        });
-
                         return {
                             orderId: data.orderId || doc.id,
                             customerName: data.customerName || 'Unknown Customer',
@@ -545,38 +531,23 @@ export default function SalesExpenseScreen() {
                         };
                     });
 
-                    // Check if there's data in Firebase
                     setHasFirebaseData(firebaseOrders.length > 0);
-
-                    // Filter only paid orders for sales
                     allOrders = firebaseOrders.filter(order => order.status === 'paid');
 
-                    console.log('🔥 Firebase sales data loaded:', {
-                        totalOrders: firebaseOrders.length,
-                        paidOrders: allOrders.length,
-                        hasFirebaseData: firebaseOrders.length > 0
-                    });
-
                 } catch (firebaseError) {
-                    console.log('⚠️ Failed to load from Firebase, falling back to local storage:', firebaseError);
-
                     const localOrders = await syncService.getPendingReceipts();
                     allOrders = localOrders.filter(order => order.status === 'paid');
                     setHasFirebaseData(false);
-                    console.log('📱 Fallback to local sales data:', allOrders.length);
                 }
             }
 
             allOrders.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
             setOrders(allOrders);
             processSalesData(allOrders);
-            calculateOverallTotals(allOrders);
+            calculateTodayTotal(allOrders);
             setLastUpdate(new Date().toLocaleTimeString());
-            console.log('✅ Final loaded sales data:', allOrders.length);
 
         } catch (error) {
-            console.error('❌ Error loading sales data:', error);
-            // Final fallback - try to get from local storage
             try {
                 const syncService = OfflineSyncService.getInstance();
                 const localOrders = await syncService.getPendingReceipts();
@@ -584,12 +555,10 @@ export default function SalesExpenseScreen() {
                 filteredOrders.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
                 setOrders(filteredOrders);
                 processSalesData(filteredOrders);
-                calculateOverallTotals(filteredOrders);
+                calculateTodayTotal(filteredOrders);
                 setLastUpdate(new Date().toLocaleTimeString());
                 setHasFirebaseData(false);
-                console.log('📱 Emergency fallback to local sales data:', filteredOrders.length);
             } catch (fallbackError) {
-                console.error('❌ Emergency fallback failed:', fallbackError);
                 setOrders([]);
                 setHasFirebaseData(false);
             }
@@ -597,6 +566,7 @@ export default function SalesExpenseScreen() {
             setLoading(false);
         }
     };
+
     const checkFirebaseData = async () => {
         try {
             const connectionMode = await getConnectionMode();
@@ -607,114 +577,67 @@ export default function SalesExpenseScreen() {
                 const snapshot = await getDocs(ordersCollection);
                 const hasData = !snapshot.empty;
                 setHasFirebaseData(hasData);
-                console.log('🔥 Firebase data check:', hasData ? 'Data exists' : 'No data');
-
-                if (hasData) {
-                    snapshot.forEach((doc) => {
-                        const data = doc.data();
-                        console.log('📊 Firebase order found:', {
-                            orderId: data.orderId,
-                            status: data.status,
-                            customerName: data.customerName,
-                            total: data.total
-                        });
-                    });
-                }
             }
         } catch (error) {
-            console.log('❌ Error checking Firebase data:', error);
             setHasFirebaseData(false);
         } finally {
             setCheckingFirebase(false);
         }
     };
 
-    // Sa useFocusEffect, update para mo-check sa Firebase data
-    useFocusEffect(
-        React.useCallback(() => {
-            loadOrders();
-            checkFirebaseData();
-        }, [timeFilter])
-    );
-
+    // ==========================================
+    // PROCESS SALES DATA BY MORNING AND AFTERNOON
+    // ==========================================
     const processSalesData = (ordersData: OrderData[]) => {
         const now = new Date();
-        let filteredOrders: OrderData[] = [];
 
-        switch (timeFilter) {
-            case 'day':
-                filteredOrders = ordersData.filter(order => {
-                    const orderDate = new Date(order.timestamp);
-                    return orderDate.toDateString() === now.toDateString();
-                });
-                break;
-            case 'week':
-                const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-                filteredOrders = ordersData.filter(order => new Date(order.timestamp) >= weekAgo);
-                break;
-            case 'month':
-                const monthAgo = new Date(now.getFullYear(), now.getMonth() - 1, now.getDate());
-                filteredOrders = ordersData.filter(order => new Date(order.timestamp) >= monthAgo);
-                break;
-            case 'year':
-                const yearAgo = new Date(now.getFullYear() - 1, now.getMonth(), now.getDate());
-                filteredOrders = ordersData.filter(order => new Date(order.timestamp) >= yearAgo);
-                break;
-        }
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const tomorrowStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
 
-        const groupedData: { [key: string]: SalesData } = {};
+        const filteredOrders = ordersData.filter(order => {
+            const orderDate = new Date(order.timestamp);
+            return orderDate >= todayStart && orderDate < tomorrowStart;
+        });
+
+        const groupedData: { [key: string]: SalesData } = {
+            'Morning': {
+                date: 'Morning',
+                sales: 0,
+                orders: 0,
+                customers: []
+            },
+            'Afternoon': {
+                date: 'Afternoon',
+                sales: 0,
+                orders: 0,
+                customers: []
+            }
+        };
 
         filteredOrders.forEach(order => {
             const date = new Date(order.timestamp);
-            let dateKey = '';
-
-            switch (timeFilter) {
-                case 'day':
-                    dateKey = date.toLocaleTimeString('en-US', { hour: '2-digit', hour12: true });
-                    break;
-                case 'week':
-                    dateKey = date.toLocaleDateString('en-US', { weekday: 'short' });
-                    break;
-                case 'month':
-                    dateKey = `Week ${Math.ceil(date.getDate() / 7)}`;
-                    break;
-                case 'year':
-                    dateKey = date.toLocaleDateString('en-US', { month: 'short' });
-                    break;
+            const hours = date.getHours();
+            
+            let period: 'Morning' | 'Afternoon';
+            
+            if (hours >= 6 && hours <= 12) {
+                period = 'Morning';
+            } else if (hours >= 13 && hours <= 20) {
+                period = 'Afternoon';
+            } else if (hours < 6) {
+                period = 'Morning';
+            } else {
+                period = 'Afternoon';
             }
 
-            if (!groupedData[dateKey]) {
-                groupedData[dateKey] = {
-                    date: dateKey,
-                    sales: 0,
-                    orders: 0,
-                    customers: []
-                };
-            }
-
-            groupedData[dateKey].sales += order.total;
-            groupedData[dateKey].orders += 1;
-            if (!groupedData[dateKey].customers.includes(order.customerName)) {
-                groupedData[dateKey].customers.push(order.customerName);
+            groupedData[period].sales += order.total;
+            groupedData[period].orders += 1;
+            if (!groupedData[period].customers.includes(order.customerName)) {
+                groupedData[period].customers.push(order.customerName);
             }
         });
 
-        const sortedData = Object.values(groupedData).sort((a, b) => {
-            switch (timeFilter) {
-                case 'day':
-                    return new Date('1970/01/01 ' + a.date).getTime() - new Date('1970/01/01 ' + b.date).getTime();
-                case 'week':
-                    const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-                    return days.indexOf(a.date) - days.indexOf(b.date);
-                case 'month':
-                    return parseInt(a.date.split(' ')[1]) - parseInt(b.date.split(' ')[1]);
-                case 'year':
-                    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-                    return months.indexOf(a.date) - months.indexOf(b.date);
-                default:
-                    return 0;
-            }
-        });
+        const sortedData = [groupedData['Morning'], groupedData['Afternoon']];
 
         setSalesData(sortedData);
     };
@@ -774,7 +697,6 @@ export default function SalesExpenseScreen() {
             setModalVisible(false);
 
         } catch (error) {
-            console.error('❌ Error saving expenses:', error);
             Alert.alert('Error', 'Failed to save expenses. Please try again.');
         } finally {
             setSavingExpense(false);
@@ -798,9 +720,6 @@ export default function SalesExpenseScreen() {
         }, 0);
     };
 
-    // ============== NEW EXPORT FUNCTION FOR EXPENSES (MATCHING LOG.TSX APPROACH) ==============
-    
-    // Generate CSV content for expenses - EXACT FORMAT AS REQUESTED
     const generateExpensesCSV = (expenses: ExpenseDocument[]): string => {
         const generatedDate = new Date().toLocaleString();
         
@@ -822,7 +741,7 @@ export default function SalesExpenseScreen() {
             csvContent += `Item,Cost\n`;
             
             expenseDoc.expenses.forEach((expense) => {
-                const description = expense.description.replace(/,/g, ' '); // Remove commas to avoid CSV issues
+                const description = expense.description.replace(/,/g, ' ');
                 const cost = `₱${expense.cost.toFixed(2)}`;
                 csvContent += `${description},${cost}\n`;
                 totalItems++;
@@ -844,10 +763,8 @@ export default function SalesExpenseScreen() {
         return csvContent;
     };
     
-    // Helper function to download file (same as log.tsx)
     const downloadFileNow = async (filePath: string, fileName: string) => {
         try {
-            // Check if file exists
             const exists = await ReactNativeBlobUtil.fs.exists(filePath);
             
             if (!exists) {
@@ -856,7 +773,6 @@ export default function SalesExpenseScreen() {
             }
             
             if (Platform.OS === 'android') {
-                // For Android - trigger download manager
                 await ReactNativeBlobUtil.android.addCompleteDownload({
                     title: fileName,
                     description: 'KapeSpot Expenses Report',
@@ -871,7 +787,6 @@ export default function SalesExpenseScreen() {
                     [{ text: 'OK' }]
                 );
             } else {
-                // For iOS - share and save
                 await Sharing.shareAsync(filePath, {
                     mimeType: 'text/csv',
                     dialogTitle: 'Save CSV Report',
@@ -880,12 +795,10 @@ export default function SalesExpenseScreen() {
             }
             
         } catch (error: any) {
-            console.error('Download error:', error);
             Alert.alert('Download Failed', error?.message || 'Unable to download file');
         }
     };
     
-    // Main export function for expenses - MATCHING LOG.TSX APPROACH
     const exportExpensesToCSV = async () => {
         if (allExpenses.length === 0) {
             Alert.alert('No Data', 'There are no expenses to export.');
@@ -895,11 +808,10 @@ export default function SalesExpenseScreen() {
         setExportingExpenses(true);
         
         try {
-            // Request permission for Android
             if (Platform.OS === 'android') {
                 const androidVersion = parseInt(String(Platform.Version), 10);
                 
-                if (androidVersion < 29) { // Below Android 10 needs permission
+                if (androidVersion < 29) {
                     const granted = await PermissionsAndroid.request(
                         PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
                         {
@@ -921,11 +833,9 @@ export default function SalesExpenseScreen() {
             const timestamp = new Date().toISOString().split('T')[0];
             const fileName = `KapeSpot_Expenses_Report_${timestamp}.csv`;
             
-            // ============== DIRECT SAVE TO /storage/Download/ ==============
             let filePath = '';
             
             if (Platform.OS === 'android') {
-                // Try multiple paths to find the working one
                 const possiblePaths = [
                     '/storage/Download',
                     ReactNativeBlobUtil.fs.dirs.DownloadDir,
@@ -937,54 +847,36 @@ export default function SalesExpenseScreen() {
                         const folderExists = await ReactNativeBlobUtil.fs.exists(path);
                         if (folderExists) {
                             workingPath = path;
-                            console.log('✅ Found working path:', path);
                             break;
                         }
-                    } catch (e) {
-                        console.log('Path not accessible:', path);
-                    }
+                    } catch (e) {}
                 }
                 
-                // If no path found, use default
                 if (!workingPath) {
                     workingPath = '/storage/Download';
-                    // Create folder if not exists
                     try {
                         await ReactNativeBlobUtil.fs.mkdir(workingPath);
-                    } catch (e) {
-                        console.log('Folder creation skipped:', e);
-                    }
+                    } catch (e) {}
                 }
                 
                 filePath = `${workingPath}/${fileName}`;
             } else {
-                // iOS path
                 const dirs = ReactNativeBlobUtil.fs.dirs;
                 filePath = `${dirs.DocumentDir}/${fileName}`;
             }
             
-            console.log('📁 Saving to:', filePath);
-            
-            // Write the file
             await ReactNativeBlobUtil.fs.writeFile(filePath, csvContent, 'utf8');
             
-            // Verify file exists
             const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
             
             if (!fileExists) {
                 throw new Error('File save failed - file not found after write');
             }
             
-            // Get file info
-            const fileInfo = await ReactNativeBlobUtil.fs.stat(filePath);
-            console.log('✅ File saved:', fileInfo);
-            
-            // Calculate totals
             const grandTotal = getAllExpensesTotal();
             const totalBatches = allExpenses.length;
             const totalItems = allExpenses.reduce((total, doc) => total + doc.expenses.length, 0);
             
-            // Show success with DOWNLOAD button
             Alert.alert(
                 '✅ Export Successful!',
                 `📊 ${totalBatches} batches\n📝 ${totalItems} items\n💰 ₱${grandTotal.toFixed(2)}\n\n📄 ${fileName}\n📂 storage/Download/`,
@@ -1001,21 +893,17 @@ export default function SalesExpenseScreen() {
             );
             
         } catch (error: any) {
-            console.error('Export error:', error);
             Alert.alert('Export Failed', error?.message || 'Unknown error occurred');
         } finally {
             setExportingExpenses(false);
         }
     };
 
-    // Utility function to check if print data is too large
     const isPrintDataTooLarge = (data: string, maxSize: number = 2000): boolean => {
         const byteLength = new TextEncoder().encode(data).length;
-        console.log(`📊 Print data size: ${byteLength} bytes`);
         return byteLength > maxSize;
     };
 
-    // Helper function to generate receipt content
     const generateExpensesReceiptContent = (): string => {
         const currentDate = new Date().toLocaleDateString();
         const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -1073,23 +961,16 @@ export default function SalesExpenseScreen() {
         return receiptContent;
     };
 
-    // Function to print today's sales using connected Bluetooth printer
     const printTodaySales = async () => {
-        // Check if Bluetooth is connected
         if (!isBluetoothConnected || !bluetoothConnection) {
             Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
             return;
         }
 
         try {
-            console.log('🔵 Bluetooth is connected, proceeding with print...');
-            console.log('📱 Connected device:', bluetoothDeviceName);
-
-            const todayTotal = overallTotals.today;
             const currentDate = new Date().toLocaleDateString();
             const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-            // Create receipt content
             const receiptContent = `
 KAPE SPOT
 ------------
@@ -1102,21 +983,14 @@ TOTAL TODAY SALES
 Thank you!
         `.trim();
 
-            console.log('🖨️ Preparing to print to:', bluetoothDeviceName);
-            console.log('📄 Receipt content:', receiptContent);
-
-            // Send to Bluetooth printer
             await sendToBluetoothPrinter(receiptContent);
 
         } catch (error) {
-            console.error('❌ Error printing today sales:', error);
             Alert.alert('Print Error', 'Failed to print today sales. Please check printer connection.');
         }
     };
 
-    // Function to print all expenses with large data handling
     const printAllExpenses = async () => {
-        // Check if Bluetooth is connected
         if (!isBluetoothConnected || !bluetoothConnection) {
             Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
             return;
@@ -1128,26 +1002,13 @@ Thank you!
         }
 
         try {
-            console.log('🔵 Bluetooth is connected, proceeding with all expenses print...');
-            console.log('📱 Connected device:', bluetoothDeviceName);
-
             const receiptContent = generateExpensesReceiptContent();
-
-            console.log('🖨️ Preparing to print all expenses to:', bluetoothDeviceName);
-            console.log('📄 All expenses content length:', receiptContent.length);
-            console.log('📊 Total batches:', allExpenses.length);
-            console.log('📊 Total items:', allExpenses.reduce((total, doc) => total + doc.expenses.length, 0));
-
-            // Send to Bluetooth printer
             await sendToBluetoothPrinter(receiptContent);
-
         } catch (error) {
-            console.error('❌ Error printing all expenses:', error);
             Alert.alert('Print Error', 'Failed to print all expenses. Please check printer connection.');
         }
     };
 
-    // Function to handle large expenses printing with confirmation
     const printLargeExpensesInBatches = async () => {
         if (allExpenses.length === 0) {
             Alert.alert('No Data', 'There are no expenses to print.');
@@ -1173,10 +1034,8 @@ Thank you!
         }
     };
 
-    // Function to send data to Bluetooth printer - UPDATED VERSION FOR LARGE DATA
     const sendToBluetoothPrinter = async (data: string) => {
         try {
-            // Double check Bluetooth connection
             if (!isBluetoothConnected || !bluetoothConnection) {
                 throw new Error('Bluetooth is not connected. Please connect to printer first.');
             }
@@ -1191,22 +1050,12 @@ Thank you!
             const serviceData = JSON.parse(bluetoothService);
             const { peripheralId, serviceId, transfer } = serviceData;
 
-            console.log('📡 Printer details:', {
-                peripheralId,
-                serviceId,
-                transfer,
-                deviceName: bluetoothDeviceName,
-                isConnected: isBluetoothConnected
-            });
-
-            // Ensure BleManager is ready
             try {
                 await BleManager.checkState();
             } catch {
                 await BleManager.start({ showAlert: false });
             }
 
-            // Thermal printer commands
             const initializePrinter = [0x1B, 0x40];
             const textNormal = [0x1B, 0x21, 0x00];
             const centerAlign = [0x1B, 0x61, 0x01];
@@ -1214,14 +1063,11 @@ Thank you!
             const lineFeed = [0x0A];
             const paperCut = [0x1D, 0x56, 0x41, 0x10];
 
-            // Convert text to bytes
             const textBytes = Array.from(new TextEncoder().encode(data));
 
-            // Split data into chunks to avoid buffer overflow
-            const CHUNK_SIZE = 100; // Reduced chunk size for better reliability
+            const CHUNK_SIZE = 100;
             const chunks: number[][] = [];
 
-            // Add initialization and alignment commands to first chunk
             const firstChunk = [
                 ...initializePrinter,
                 ...centerAlign,
@@ -1229,27 +1075,15 @@ Thank you!
             ];
             chunks.push(firstChunk);
 
-            // Create remaining chunks
             for (let i = CHUNK_SIZE; i < textBytes.length; i += CHUNK_SIZE) {
                 chunks.push(textBytes.slice(i, i + CHUNK_SIZE));
             }
 
-            // Add final commands to last chunk
             const lastChunk = chunks[chunks.length - 1];
             lastChunk.push(...lineFeed, ...lineFeed, ...paperCut);
 
-            console.log(`🖨️ Sending ${chunks.length} chunks to printer`);
-            console.log('🔵 Bluetooth Status:', {
-                connected: isBluetoothConnected,
-                device: bluetoothDeviceName,
-                peripheralId: peripheralId
-            });
-
-            // Send chunks with delay between them
             for (let i = 0; i < chunks.length; i++) {
                 const chunk = chunks[i];
-                console.log(`📦 Sending chunk ${i + 1}/${chunks.length} (${chunk.length} bytes)`);
-
                 await BleManager.write(
                     peripheralId,
                     serviceId,
@@ -1258,28 +1092,22 @@ Thank you!
                     chunk.length
                 );
 
-                // Add small delay between chunks to prevent overwhelming the printer
                 if (i < chunks.length - 1) {
                     await new Promise(resolve => setTimeout(resolve, 100));
                 }
             }
 
-            console.log('✅ All data printed successfully');
             Alert.alert('Print Success', 'Report printed successfully!');
 
         } catch (error) {
-            console.error('❌ Print error:', error);
-
             let errorMessage = 'Print failed. ';
 
-            // Proper error type checking
             if (error instanceof Error) {
                 errorMessage += error.message;
             } else {
                 errorMessage += 'Unknown error occurred.';
             }
 
-            // Additional Bluetooth connection check in error
             if (!isBluetoothConnected) {
                 errorMessage += ' Bluetooth connection lost.';
             }
@@ -1287,12 +1115,6 @@ Thank you!
             throw new Error(errorMessage);
         }
     };
-
-    useFocusEffect(
-        React.useCallback(() => {
-            loadOrders();
-        }, [timeFilter])
-    );
 
     const getTotalSales = () => {
         return salesData.reduce((total, item) => total + item.sales, 0);
@@ -1315,7 +1137,6 @@ Thank you!
         return totalOrders > 0 ? getTotalSales() / totalOrders : 0;
     };
 
-    // Function to delete a single expense batch
     const deleteExpenseBatch = async (expenseId: string) => {
         try {
             if (!isOnlineMode) {
@@ -1337,7 +1158,6 @@ Thank you!
                                 Alert.alert('Success', 'Expense batch deleted successfully!');
                                 loadAllExpenses();
                             } catch (error) {
-                                console.error('❌ Error deleting expense batch:', error);
                                 Alert.alert('Error', 'Failed to delete expense batch.');
                             }
                         }
@@ -1345,12 +1165,10 @@ Thank you!
                 ]
             );
         } catch (error) {
-            console.error('❌ Error deleting expense batch:', error);
             Alert.alert('Error', 'Failed to delete expense batch.');
         }
     };
 
-    // Function to delete all expenses
     const deleteAllExpenses = async () => {
         try {
             if (!isOnlineMode) {
@@ -1382,7 +1200,6 @@ Thank you!
                                 Alert.alert('Success', 'All expenses deleted successfully!');
                                 setAllExpenses([]);
                             } catch (error) {
-                                console.error('❌ Error deleting all expenses:', error);
                                 Alert.alert('Error', 'Failed to delete all expenses.');
                             } finally {
                                 setLoadingExpenses(false);
@@ -1392,7 +1209,6 @@ Thank you!
                 ]
             );
         } catch (error) {
-            console.error('❌ Error deleting all expenses:', error);
             Alert.alert('Error', 'Failed to delete all expenses.');
         }
     };
@@ -1406,10 +1222,8 @@ Thank you!
                 style={styles.backgroundImage}
                 resizeMode="cover"
             >
-                {/* Main Scroll Container */}
                 <ScrollView style={styles.scrollContainer} showsVerticalScrollIndicator={false}>
                     <ThemedView style={styles.content}>
-                        {/* Header Container */}
                         <ThemedView style={styles.headerContainer}>
                             <ThemedView style={styles.headerSection}>
                                 <ThemedView style={styles.headerTop}>
@@ -1427,7 +1241,6 @@ Thank you!
                                         >
                                             <Feather name="list" size={18} color="#854442" />
                                         </TouchableOpacity>
-                                        {/* Printer Button */}
                                         <TouchableOpacity
                                             style={[
                                                 styles.printerButton,
@@ -1451,11 +1264,6 @@ Thank you!
                                     </ThemedView>
                                 </ThemedView>
 
-                                {/* Sa header section, idugang ang Firebase status */}
-                                
-
-
-                                {/* Bluetooth Connection Status */}
                                 {isBluetoothConnected ? (
                                     <ThemedView style={styles.bluetoothStatus}>
                                         <Feather name="bluetooth" size={14} color="#007AFF" />
@@ -1472,65 +1280,14 @@ Thank you!
                                     </ThemedView>
                                 )}
 
-                                {/* Overall Sales Totals */}
-                                <ThemedView style={styles.overallTotalsContainer}>
-                                    <ThemedView style={styles.overallTotalItem}>
-                                        <ThemedText style={styles.overallTotalLabel}>Today</ThemedText>
-                                        <ThemedText style={styles.overallTotalValue}>₱{overallTotals.today.toFixed(2)}</ThemedText>
-                                    </ThemedView>
-                                    <ThemedView style={styles.overallTotalItem}>
-                                        <ThemedText style={styles.overallTotalLabel}>This Week</ThemedText>
-                                        <ThemedText style={styles.overallTotalValue}>₱{overallTotals.week.toFixed(2)}</ThemedText>
-                                    </ThemedView>
-                                    <ThemedView style={styles.overallTotalItem}>
-                                        <ThemedText style={styles.overallTotalLabel}>This Month</ThemedText>
-                                        <ThemedText style={styles.overallTotalValue}>₱{overallTotals.month.toFixed(2)}</ThemedText>
-                                    </ThemedView>
-                                    <ThemedView style={styles.overallTotalItem}>
-                                        <ThemedText style={styles.overallTotalLabel}>This Year</ThemedText>
-                                        <ThemedText style={styles.overallTotalValue}>₱{overallTotals.year.toFixed(2)}</ThemedText>
-                                    </ThemedView>
-                                </ThemedView>
-
-                                {/* Time Filter Buttons */}
-                                <ThemedView style={styles.filterContainer}>
-                                    <TouchableOpacity
-                                        style={[styles.filterButton, timeFilter === 'day' && styles.filterButtonActive]}
-                                        onPress={() => setTimeFilter('day')}
-                                    >
-                                        <ThemedText style={[styles.filterButtonText, timeFilter === 'day' && styles.filterButtonTextActive]}>
-                                            TODAY
-                                        </ThemedText>
-                                    </TouchableOpacity>
-                                    <TouchableOpacity
-                                        style={[styles.filterButton, timeFilter === 'week' && styles.filterButtonActive]}
-                                        onPress={() => setTimeFilter('week')}
-                                    >
-                                        <ThemedText style={[styles.filterButtonText, timeFilter === 'week' && styles.filterButtonTextActive]}>
-                                            THIS WEEK
-                                        </ThemedText>
-                                    </TouchableOpacity>
-                                    <TouchableOpacity
-                                        style={[styles.filterButton, timeFilter === 'month' && styles.filterButtonActive]}
-                                        onPress={() => setTimeFilter('month')}
-                                    >
-                                        <ThemedText style={[styles.filterButtonText, timeFilter === 'month' && styles.filterButtonTextActive]}>
-                                            THIS MONTH
-                                        </ThemedText>
-                                    </TouchableOpacity>
-                                    <TouchableOpacity
-                                        style={[styles.filterButton, timeFilter === 'year' && styles.filterButtonActive]}
-                                        onPress={() => setTimeFilter('year')}
-                                    >
-                                        <ThemedText style={[styles.filterButtonText, timeFilter === 'year' && styles.filterButtonTextActive]}>
-                                            THIS YEAR
-                                        </ThemedText>
-                                    </TouchableOpacity>
+                                <ThemedView style={styles.todayTotalContainer}>
+                                    <ThemedText style={styles.todayTotalLabel}>TODAY'S SALES</ThemedText>
+                                    <ThemedText style={styles.todayTotalValue}>₱{todayTotal.toFixed(2)}</ThemedText>
                                 </ThemedView>
                             </ThemedView>
                         </ThemedView>
 
-                        {/* All Expenses View Modal - UPDATED WITH EXPORT BUTTON MATCHING LOG.TSX */}
+                        {/* All Expenses View Modal */}
                         <Modal
                             animationType="slide"
                             transparent={true}
@@ -1554,7 +1311,6 @@ Thank you!
                                                 </ThemedText>
                                             </ThemedView>
                                             <ThemedView style={styles.modalHeaderRight}>
-                                                {/* Print Button for All Expenses */}
                                                 <TouchableOpacity
                                                     style={[
                                                         styles.printButton,
@@ -1569,7 +1325,6 @@ Thank you!
                                                         color={(!isBluetoothConnected || allExpenses.length === 0) ? "#C4A484" : "#874E3B"}
                                                     />
                                                 </TouchableOpacity>
-                                                {/* UPDATED EXPORT BUTTON - MATCHING LOG.TSX */}
                                                 <TouchableOpacity
                                                     style={[styles.exportButton, exportingExpenses && styles.exportButtonDisabled]}
                                                     onPress={exportExpensesToCSV}
@@ -1604,14 +1359,12 @@ Thank you!
                                             </ThemedView>
                                         ) : (
                                             <>
-                                                {/* Export Summary */}
                                                 <ThemedView style={styles.exportSummary}>
                                                     <ThemedText style={styles.exportSummaryText}>
                                                         Total: ₱{getAllExpensesTotal().toFixed(2)} • {allExpenses.length} batches
                                                     </ThemedText>
                                                 </ThemedView>
 
-                                                {/* Expenses List */}
                                                 <ScrollView
                                                     style={styles.expensesListContainer}
                                                     showsVerticalScrollIndicator={false}
@@ -1673,7 +1426,9 @@ Thank you!
                                     <Feather name="dollar-sign" size={20} color="#16A34A" />
                                 </ThemedView>
                                 <ThemedText style={styles.summaryValue}>₱{getTotalSales().toFixed(2)}</ThemedText>
-                                <ThemedText style={styles.summaryLabel}>Total Sales</ThemedText>
+                                <ThemedText style={styles.summaryLabel}>
+                                    Today's{'\n'}Sales
+                                </ThemedText>
                             </ThemedView>
 
                             <ThemedView style={styles.summaryCard}>
@@ -1681,7 +1436,9 @@ Thank you!
                                     <Feather name="shopping-bag" size={20} color="#874E3B" />
                                 </ThemedView>
                                 <ThemedText style={styles.summaryValue}>{getTotalOrders()}</ThemedText>
-                                <ThemedText style={styles.summaryLabel}>Total Orders</ThemedText>
+                                <ThemedText style={styles.summaryLabel}>
+                                    Today's{'\n'}Orders
+                                </ThemedText>
                             </ThemedView>
 
                             <ThemedView style={styles.summaryCard}>
@@ -1689,21 +1446,23 @@ Thank you!
                                     <Feather name="users" size={20} color="#D97706" />
                                 </ThemedView>
                                 <ThemedText style={styles.summaryValue}>{getTotalCustomers()}</ThemedText>
-                                <ThemedText style={styles.summaryLabel}>Customers</ThemedText>
+                                <ThemedText style={styles.summaryLabel}>
+                                    Total{'\n'}Customers
+                                </ThemedText>
                             </ThemedView>
                         </ThemedView>
 
-                        {/* Charts Section - Side by Side */}
+                        {/* Charts Section - Side by Side (Clickable) */}
                         <ThemedView style={styles.chartsRow}>
-                            {/* Sales Chart */}
-                            <ThemedView style={styles.chartSection}>
+                            <TouchableOpacity 
+                                style={styles.chartSection}
+                                onPress={() => setExpandedChart('sales')}
+                                activeOpacity={0.7}
+                            >
                                 <ThemedView style={styles.chartHeader}>
                                     <ThemedText style={styles.chartTitle}>Sales</ThemedText>
-                                    <ThemedText style={styles.chartSubtitle}>
-                                        {timeFilter === 'day' ? 'Today.' :
-                                            timeFilter === 'week' ? 'This Week.' :
-                                                timeFilter === 'month' ? 'This Month.' : 'This Year.'}
-                                    </ThemedText>
+                                    <ThemedText style={styles.chartSubtitle}>Today</ThemedText>
+                                    <Feather name="maximize-2" size={12} color="#854442" style={styles.expandIcon} />
                                 </ThemedView>
 
                                 {salesData.length > 0 ? (
@@ -1711,21 +1470,25 @@ Thank you!
                                         data={salesData.map(item => item.sales)}
                                         labels={salesData.map(item => item.date)}
                                         color="#854442"
-                                        title="Sales Trend"
+                                        title="Sales Trend (Today)"
                                     />
                                 ) : (
                                     <ThemedView style={styles.noDataContainer}>
                                         <Feather name="bar-chart-2" size={32} color="#854442" />
-                                        <ThemedText style={styles.noDataText}>No sales data</ThemedText>
+                                        <ThemedText style={styles.noDataText}>No sales today</ThemedText>
                                     </ThemedView>
                                 )}
-                            </ThemedView>
+                            </TouchableOpacity>
 
-                            {/* Orders Chart */}
-                            <ThemedView style={styles.chartSection}>
+                            <TouchableOpacity 
+                                style={styles.chartSection}
+                                onPress={() => setExpandedChart('orders')}
+                                activeOpacity={0.7}
+                            >
                                 <ThemedView style={styles.chartHeader}>
                                     <ThemedText style={styles.chartTitle}>Orders</ThemedText>
                                     <ThemedText style={styles.chartSubtitle}>Order Count</ThemedText>
+                                    <Feather name="maximize-2" size={12} color="#854442" style={styles.expandIcon} />
                                 </ThemedView>
 
                                 {salesData.length > 0 ? (
@@ -1733,30 +1496,116 @@ Thank you!
                                         data={salesData.map(item => item.orders)}
                                         labels={salesData.map(item => item.date)}
                                         color="#854442"
-                                        title="Orders Trend"
+                                        title="Orders Trend (Today)"
                                     />
                                 ) : (
                                     <ThemedView style={styles.noDataContainer}>
                                         <Feather name="bar-chart-2" size={32} color="#854442" />
-                                        <ThemedText style={styles.noDataText}>No orders data</ThemedText>
+                                        <ThemedText style={styles.noDataText}>No orders today</ThemedText>
                                     </ThemedView>
                                 )}
-                            </ThemedView>
+                            </TouchableOpacity>
                         </ThemedView>
 
-                        {/* Recent Activity - With Scrollable Content */}
+                        {/* Recent Activity */}
                         <ThemedView style={styles.recentActivitySection}>
                             <ThemedView style={styles.activityHeader}>
                                 <ThemedText style={styles.sectionTitle}>Recent Sales</ThemedText>
-                                <ThemedText style={styles.activitySubtitle}>Transactions .</ThemedText>
+                                <ThemedText style={styles.activitySubtitle}>Today's Transactions</ThemedText>
                             </ThemedView>
 
-                            {/* Scrollable Recent Sales List */}
                             <RecentSalesList orders={orders} />
                         </ThemedView>
                     </ThemedView>
                 </ScrollView>
             </ImageBackground>
+
+            {/* ========================================== */}
+            {/* EXPANDED CHART MODAL */}
+            {/* ========================================== */}
+            <Modal
+                animationType="fade"
+                transparent={true}
+                visible={expandedChart !== null}
+                onRequestClose={() => setExpandedChart(null)}
+            >
+                <ThemedView style={styles.expandedModalOverlay}>
+                    <ThemedView style={styles.expandedModalContent}>
+                        {/* Header */}
+                        <ThemedView style={styles.expandedModalHeader}>
+                            <ThemedText style={styles.expandedModalTitle}>
+                                {expandedChart === 'sales' ? 'Sales Trend' : 'Orders Trend'}
+                            </ThemedText>
+                            <TouchableOpacity 
+                                style={styles.expandedCloseButton}
+                                onPress={() => setExpandedChart(null)}
+                            >
+                                <Feather name="x" size={24} color="#874E3B" />
+                            </TouchableOpacity>
+                        </ThemedView>
+
+                        {/* Subtitle */}
+                        <ThemedText style={styles.expandedModalSubtitle}>
+                            Today's Data (Morning vs Afternoon)
+                        </ThemedText>
+
+                        {/* Chart */}
+                        <ThemedView style={styles.expandedChartContainer}>
+                            {salesData.length > 0 ? (
+                                <SimpleBarChart
+                                    data={expandedChart === 'sales' 
+                                        ? salesData.map(item => item.sales) 
+                                        : salesData.map(item => item.orders)}
+                                    labels={salesData.map(item => item.date)}
+                                    color="#854442"
+                                    title={expandedChart === 'sales' ? 'Sales' : 'Orders'}
+                                    expanded={true}
+                                />
+                            ) : (
+                                <ThemedView style={styles.noDataContainer}>
+                                    <Feather name="bar-chart-2" size={48} color="#854442" />
+                                    <ThemedText style={styles.noDataText}>No data available</ThemedText>
+                                </ThemedView>
+                            )}
+                        </ThemedView>
+
+                        {/* Summary Breakdown */}
+                        {salesData.length > 0 && (
+                            <ThemedView style={styles.expandedBreakdown}>
+                                <ThemedText style={styles.expandedBreakdownTitle}>Breakdown</ThemedText>
+                                
+                                {salesData.map((item, index) => (
+                                    <ThemedView key={index} style={styles.expandedBreakdownRow}>
+                                        <ThemedView style={styles.expandedBreakdownLabelContainer}>
+                                            <Feather 
+                                                name={item.date === 'Morning' ? 'sunrise' : 'sunset'} 
+                                                size={16} 
+                                                color="#874E3B" 
+                                            />
+                                            <ThemedText style={styles.expandedBreakdownLabel}>
+                                                {item.date}
+                                            </ThemedText>
+                                        </ThemedView>
+                                        <ThemedText style={styles.expandedBreakdownValue}>
+                                            {expandedChart === 'sales' 
+                                                ? `₱${item.sales.toFixed(2)}`
+                                                : `${item.orders} orders`}
+                                        </ThemedText>
+                                    </ThemedView>
+                                ))}
+                            </ThemedView>
+                        )}
+
+                        {/* Close Button */}
+                        <TouchableOpacity 
+                            style={styles.expandedModalCloseButton}
+                            onPress={() => setExpandedChart(null)}
+                        >
+                            <ThemedText style={styles.expandedModalCloseButtonText}>Close</ThemedText>
+                        </TouchableOpacity>
+                    </ThemedView>
+                </ThemedView>
+            </Modal>
 
             {/* Expense Modal */}
             <Modal
@@ -1781,7 +1630,6 @@ Thank you!
                                 </TouchableOpacity>
                             </ThemedView>
 
-                            {/* Table Header */}
                             <ThemedView style={styles.tableHeader}>
                                 <ThemedView style={[styles.tableCell, styles.headerCell, { flex: 2 }]}>
                                     <ThemedText style={styles.headerText}>Expenses</ThemedText>
@@ -1796,7 +1644,6 @@ Thank you!
                                 </ThemedView>
                             </ThemedView>
 
-                            {/* Expense Rows */}
                             <View style={styles.tableContainer}>
                                 {expenseRows.map((row, index) => (
                                     <ThemedView key={index} style={styles.tableRow}>
@@ -1835,7 +1682,6 @@ Thank you!
                                 ))}
                             </View>
 
-                            {/* Total Row */}
                             <ThemedView style={styles.totalRow}>
                                 <ThemedView style={[styles.tableCell, { flex: 2 }]}>
                                     <ThemedText style={styles.totalLabel}>Total</ThemedText>
@@ -1901,7 +1747,46 @@ const styles = StyleSheet.create({
         borderWidth: 1,
         borderColor: '#854442',
     },
-    // Printer Button Styles
+    todayTotalContainer: {
+        alignItems: 'center',
+        backgroundColor: '#854442',
+        borderRadius: 12,
+        paddingVertical: 16,
+        paddingHorizontal: 20,
+        marginBottom: 12,
+        borderWidth: 2,
+        borderColor: '#6B3E2D',
+    },
+    todayTotalLabel: {
+        fontSize: 14,
+        fontWeight: 'bold',
+        color: '#F5E6D3',
+        letterSpacing: 1,
+        marginBottom: 4,
+    },
+    todayTotalValue: {
+        fontSize: 32,
+        fontWeight: 'bold',
+        color: '#FFFEEA',
+        fontFamily: 'LobsterTwoRegular',
+    },
+    todayOnlyBadge: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 6,
+        backgroundColor: '#874E3B',
+        paddingVertical: 6,
+        paddingHorizontal: 12,
+        borderRadius: 20,
+        alignSelf: 'center',
+    },
+    todayOnlyBadgeText: {
+        fontSize: 11,
+        fontWeight: 'bold',
+        color: '#FFFEEA',
+        letterSpacing: 0.5,
+    },
     printerButton: {
         width: 35,
         height: 35,
@@ -1916,7 +1801,6 @@ const styles = StyleSheet.create({
         backgroundColor: '#F5E6D3',
         borderColor: '#C4A484',
     },
-    // Sa styles, idugang:
     firebaseDataStatus: {
         fontSize: 12,
         fontWeight: '600',
@@ -1946,7 +1830,6 @@ const styles = StyleSheet.create({
         marginLeft: 8,
         fontWeight: '500',
     },
-    // Print Button Styles for All Expenses Modal
     printButton: {
         width: 40,
         height: 40,
@@ -1993,7 +1876,6 @@ const styles = StyleSheet.create({
         marginLeft: 8,
         fontWeight: '500',
     },
-    // Last Update Text
     lastUpdateText: {
         fontSize: 11,
         color: '#8B7355',
@@ -2002,36 +1884,6 @@ const styles = StyleSheet.create({
         textAlign: 'center',
         fontWeight: 'bold'
     },
-    // Overall Totals Styles
-    overallTotalsContainer: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        marginBottom: 12,
-        padding: 12,
-        backgroundColor: '#F5E6D3',
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: '#854442',
-    },
-    overallTotalItem: {
-        alignItems: 'center',
-        flex: 1,
-        backgroundColor: 'transparent'
-    },
-    overallTotalLabel: {
-        fontSize: 12,
-        fontWeight: 'bold',
-        color: '#5A3921',
-        marginBottom: 4,
-        textAlign: 'center',
-    },
-    overallTotalValue: {
-        fontSize: 13,
-        fontWeight: 'bold',
-        color: '#874E3B',
-        textAlign: 'center',
-    },
-    // Add these to your styles
     loadingContainer: {
         padding: 20,
         alignItems: 'center',
@@ -2158,16 +2010,19 @@ const styles = StyleSheet.create({
     modalHeaderLeft: {
         flex: 1,
         backgroundColor: 'transparent'
-    }, expensesCount: {
+    },
+    expensesCount: {
         fontSize: 12,
         color: '#8B7355',
         marginTop: 2,
-    }, modalHeaderRight: {
+    },
+    modalHeaderRight: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
         backgroundColor: 'transparent'
-    }, exportButton: {
+    },
+    exportButton: {
         width: 40,
         height: 40,
         borderRadius: 8,
@@ -2201,33 +2056,6 @@ const styles = StyleSheet.create({
         fontStyle: 'italic',
         marginBottom: 12,
     },
-    filterContainer: {
-        flexDirection: 'row',
-        gap: 8,
-        backgroundColor: 'transparent'
-    },
-    filterButton: {
-        flex: 1,
-        paddingVertical: 2,
-        paddingHorizontal: 2,
-        borderRadius: 8,
-        backgroundColor: '#F5E6D3',
-        borderWidth: 1,
-        borderColor: '#854442',
-        alignItems: 'center',
-    },
-    filterButtonActive: {
-        backgroundColor: '#854442',
-        borderColor: '#854442',
-    },
-    filterButtonText: {
-        fontSize: 12,
-        fontWeight: 'bold',
-        color: '#854442',
-    },
-    filterButtonTextActive: {
-        color: '#FFFEEA',
-    },
     reloadButton: {
         width: 35,
         height: 35,
@@ -2238,7 +2066,6 @@ const styles = StyleSheet.create({
         borderWidth: 1,
         borderColor: '#854442',
     },
-    // Summary Cards - 1x4 Single Row
     summaryRow: {
         flexDirection: 'row',
         justifyContent: 'space-between',
@@ -2279,18 +2106,26 @@ const styles = StyleSheet.create({
         marginBottom: 2,
     },
     summaryLabel: {
-        fontSize: 10,
+        fontSize: 12,
         color: '#5A3921',
         textAlign: 'center',
+        lineHeight: 14,
+        minHeight: 28,
     },
-    // Charts Section - Side by Side
+    summaryLabel1: {
+        fontSize: 12,
+        color: '#5A3921',
+        textAlign: 'center',
+        lineHeight: 14,
+        minHeight: 28,
+        paddingHorizontal: 2, 
+    },
     chartsRow: {
         flexDirection: 'row',
         justifyContent: 'space-between',
         marginBottom: 16,
         backgroundColor: 'transparent'
     },
-
     chartSection: {
         flex: 1,
         backgroundColor: "rgba(223, 204, 175, 1)",
@@ -2303,7 +2138,8 @@ const styles = StyleSheet.create({
     chartHeader: {
         marginBottom: 12,
         alignItems: 'center',
-        backgroundColor: 'transparent'
+        backgroundColor: 'transparent',
+        position: 'relative',
     },
     chartTitle: {
         fontSize: 16,
@@ -2313,13 +2149,26 @@ const styles = StyleSheet.create({
         textAlign: 'center',
     },
     chartSubtitle: {
-        fontSize: 10,
+        fontSize: 12,
         color: '#854442',
         textAlign: 'center',
+        lineHeight: 14,
+        minHeight: 28,     
+        paddingHorizontal: 2,
+    },
+    expandIcon: {
+        position: 'absolute',
+        top: 0,
+        right: 0,
     },
     chartWrapper: {
         alignItems: 'center',
         justifyContent: 'center',
+    },
+    chartWrapperExpanded: {
+        alignItems: 'center',
+        justifyContent: 'center',
+        paddingVertical: 10,
     },
     chartMiniTitle: {
         fontSize: 12,
@@ -2339,7 +2188,6 @@ const styles = StyleSheet.create({
         marginTop: 8,
         textAlign: 'center',
     },
-    // Recent Activity - Fixed height with scroll
     recentActivitySection: {
         backgroundColor: "rgba(223, 204, 175, 1)",
         borderRadius: 12,
@@ -2347,7 +2195,7 @@ const styles = StyleSheet.create({
         marginBottom: 16,
         borderWidth: 1,
         borderColor: '#854442',
-        height: 350, // Fixed height for the container
+        height: 350,
     },
     activityHeader: {
         marginBottom: 12,
@@ -2365,9 +2213,11 @@ const styles = StyleSheet.create({
         fontSize: 12,
         color: '#5A3921',
         textAlign: 'center',
+        lineHeight: 14,
+        minHeight: 28,
     },
     activityList: {
-        flex: 1, // Takes remaining space in the container
+        flex: 1,
     },
     activityItem: {
         flexDirection: 'row',
@@ -2405,7 +2255,6 @@ const styles = StyleSheet.create({
         fontWeight: 'bold',
         color: '#874E3B',
     },
-    // Modal Styles
     modalOverlay: {
         flex: 1,
         backgroundColor: 'rgba(0, 0, 0, 0.5)',
@@ -2437,7 +2286,6 @@ const styles = StyleSheet.create({
         fontWeight: 'bold',
         color: '#874E3B',
     },
-    // Table Styles
     tableHeader: {
         flexDirection: 'row',
         borderBottomWidth: 2,
@@ -2528,7 +2376,6 @@ const styles = StyleSheet.create({
     closeButton: {
         padding: 4,
     },
-
     modalButtons: {
         flexDirection: 'row',
         gap: 12,
@@ -2562,6 +2409,118 @@ const styles = StyleSheet.create({
         fontSize: 16,
     },
     saveButtonText: {
+        color: '#FFFEEA',
+        fontWeight: 'bold',
+        fontSize: 16,
+    },
+    // ==========================================
+    // EXPANDED CHART MODAL STYLES
+    // ==========================================
+    expandedModalOverlay: {
+        flex: 1,
+        backgroundColor: 'rgba(0, 0, 0, 0.7)',
+        justifyContent: 'center',
+        alignItems: 'center',
+        padding: 20,
+    },
+    expandedModalContent: {
+        width: '100%',
+        maxWidth: 500,
+        backgroundColor: '#FFFEEA',
+        borderRadius: 20,
+        padding: 20,
+        borderWidth: 2,
+        borderColor: '#854442',
+        shadowColor: '#000',
+        shadowOffset: {
+            width: 0,
+            height: 10,
+        },
+        shadowOpacity: 0.3,
+        shadowRadius: 20,
+        elevation: 10,
+    },
+    expandedModalHeader: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginBottom: 8,
+        backgroundColor: 'transparent',
+    },
+    expandedModalTitle: {
+        fontSize: 22,
+        fontWeight: 'bold',
+        color: '#854442',
+        fontFamily: 'LobsterTwoRegular',
+    },
+    expandedCloseButton: {
+        padding: 4,
+        backgroundColor: 'transparent',
+    },
+    expandedModalSubtitle: {
+        fontSize: 13,
+        color: '#8B7355',
+        textAlign: 'center',
+        marginBottom: 20,
+        fontStyle: 'italic',
+    },
+    expandedChartContainer: {
+        backgroundColor: 'rgba(223, 204, 175, 0.5)',
+        borderRadius: 12,
+        padding: 12,
+        marginBottom: 16,
+        borderWidth: 1,
+        borderColor: '#854442',
+    },
+    expandedBreakdown: {
+        backgroundColor: '#F5E6D3',
+        borderRadius: 12,
+        padding: 16,
+        marginBottom: 16,
+        borderWidth: 1,
+        borderColor: '#854442',
+    },
+    expandedBreakdownTitle: {
+        fontSize: 16,
+        fontWeight: 'bold',
+        color: '#854442',
+        marginBottom: 12,
+        textAlign: 'center',
+    },
+    expandedBreakdownRow: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        paddingVertical: 10,
+        borderBottomWidth: 1,
+        borderBottomColor: '#E8D8C8',
+        backgroundColor: 'transparent',
+    },
+    expandedBreakdownLabelContainer: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        backgroundColor: 'transparent',
+    },
+    expandedBreakdownLabel: {
+        fontSize: 15,
+        fontWeight: '600',
+        color: '#5A3921',
+    },
+    expandedBreakdownValue: {
+        fontSize: 16,
+        fontWeight: 'bold',
+        color: '#874E3B',
+    },
+    expandedModalCloseButton: {
+        backgroundColor: '#874E3B',
+        paddingVertical: 12,
+        borderRadius: 10,
+        alignItems: 'center',
+        borderWidth: 1,
+        borderColor: '#6B3E2D',
+    },
+    expandedModalCloseButtonText: {
         color: '#FFFEEA',
         fontWeight: 'bold',
         fontSize: 16,

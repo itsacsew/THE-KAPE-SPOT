@@ -77,6 +77,12 @@ export default function TabLayout() {
           title: 'Settings',
         }}
       />
+      <Tabs.Screen
+  name="package-inventory"
+  options={{ title: 'Package Inventory' }}
+/>
+
+<Tabs.Screen name="others" options={{ title: 'Others' }} />
 
       {/* REMOVE THESE - They don't exist as files */}
       {/* 

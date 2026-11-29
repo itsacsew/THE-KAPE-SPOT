@@ -38,7 +38,7 @@ import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as RNFS from 'react-native-fs';
 import BleManager from 'react-native-ble-manager';
-import ReactNativeBlobUtil from 'react-native-blob-util'; // ADD THIS IMPORT
+import ReactNativeBlobUtil from 'react-native-blob-util'; 
 
 interface OrderItem {
     name: string;
@@ -63,6 +63,11 @@ interface OrderData {
     order_type?: string;
     updated_at?: string;
     notes?: string;
+    // ✅ NEW: Payment details
+    paymentMethod?: 'cash' | 'e-wallet';
+    cashAmount?: number;
+    change?: number;
+    referenceNumber?: string;
 }
 
 interface BluetoothConnection {
@@ -73,7 +78,6 @@ interface BluetoothConnection {
     connectedAt: string | null;
 }
 
-// Interface for grouped item export
 interface GroupedExportItem {
     name: string;
     totalQuantity: number;
@@ -84,7 +88,7 @@ interface GroupedExportItem {
 
 const { width } = Dimensions.get('window');
 const CARD_MARGIN = 8;
-const CARD_WIDTH = (width - (CARD_MARGIN * 10)) / 2; // 2 columns with margins
+const CARD_WIDTH = (width - (CARD_MARGIN * 10)) / 2;
 
 export default function LogScreen() {
     const [orders, setOrders] = useState<OrderData[]>([]);
@@ -112,10 +116,8 @@ export default function LogScreen() {
     const [checkingFirebase, setCheckingFirebase] = useState<boolean>(false);
     const [exportingItems, setExportingItems] = useState(false);
 
-    // Initialize Firebase
     const db = getFirestore(app);
 
-    // IMPROVED: Real-time Firebase listener for ALL orders (unpaid, paid, cancelled)
     useEffect(() => {
         const setupRealTimeListener = async () => {
             try {
@@ -132,7 +134,6 @@ export default function LogScreen() {
 
                     console.log('📡 Real-time listener query created');
 
-                    // Real-time listener
                     const unsubscribe = onSnapshot(ordersQuery,
                         (snapshot) => {
                             console.log('🔄 Real-time update received from Firebase');
@@ -142,10 +143,7 @@ export default function LogScreen() {
 
                             snapshot.forEach((doc) => {
                                 const docData = doc.data();
-                                console.log(`📋 Processing order: ${docData.orderId}`, {
-                                    status: docData.status,
-                                    customerName: docData.customerName
-                                });
+                                
 
                                 const order: OrderData = {
                                     orderId: docData.orderId || doc.id,
@@ -161,7 +159,12 @@ export default function LogScreen() {
                                     cups_used: docData.cups_used,
                                     order_type: docData.order_type,
                                     updated_at: docData.updated_at,
-                                    notes: docData.notes || ''
+                                    notes: docData.notes || '',
+                                    // ✅ NEW: Map payment fields
+                                    paymentMethod: docData.payment_method || docData.paymentMethod,
+                                    cashAmount: docData.cash_amount || docData.cashAmount,
+                                    change: docData.change_amount || docData.change,
+                                    referenceNumber: docData.reference_number || docData.referenceNumber
                                 };
 
                                 firebaseOrders.push(order);
@@ -169,33 +172,28 @@ export default function LogScreen() {
 
                             console.log('✅ Processed orders count:', firebaseOrders.length);
 
-                            // Sort by timestamp with proper undefined handling
                             firebaseOrders.sort((a, b) => {
                                 const timeA = a.updated_at || a.timestamp || a.created_at || new Date().toISOString();
                                 const timeB = b.updated_at || b.timestamp || b.created_at || new Date().toISOString();
                                 return new Date(timeB).getTime() - new Date(timeA).getTime();
                             });
 
-                            // Check if there's data in Firebase
                             const hasData = firebaseOrders.length > 0;
                             setHasFirebaseData(hasData);
                             console.log('📦 Firebase has data:', hasData);
 
-                            // Update state with new data
                             setOrders(firebaseOrders);
                             setLastUpdate(new Date().toLocaleTimeString());
                             console.log('🎯 Orders state updated with:', firebaseOrders.length, 'orders');
                         },
                         (error) => {
                             console.error('💥 Real-time listener error:', error);
-                            // Fallback to manual load if real-time fails
                             loadOrders();
                         }
                     );
 
                     console.log('✅ Real-time listener setup complete');
 
-                    // Cleanup listener on unmount
                     return () => {
                         console.log('🧹 Cleaning up real-time listener');
                         unsubscribe();
@@ -203,7 +201,6 @@ export default function LogScreen() {
                 }
             } catch (error) {
                 console.log('💥 Real-time listener setup error:', error);
-                // Fallback to manual load
                 loadOrders();
             }
         };
@@ -211,7 +208,6 @@ export default function LogScreen() {
         setupRealTimeListener();
     }, []);
 
-    // Check Bluetooth connection status
     useEffect(() => {
         const checkBluetoothConnection = async () => {
             try {
@@ -263,7 +259,6 @@ export default function LogScreen() {
         return (index + 1).toString().padStart(2, '0');
     };
 
-    // Load orders with better error handling
     const loadOrders = async () => {
         console.log('🚀 Starting loadOrders...');
         setLoading(true);
@@ -275,13 +270,11 @@ export default function LogScreen() {
             let allOrders: OrderData[] = [];
 
             if (connectionMode === 'offline') {
-                // Load from local storage - ALL ORDERS (unpaid, paid, cancelled)
                 console.log('📱 Loading ALL orders from local storage...');
                 const localOrders = await syncService.getPendingReceipts();
                 allOrders = localOrders;
                 console.log('📱 Local orders loaded:', allOrders.length);
 
-                // Sort by timestamp
                 allOrders.sort((a, b) => {
                     const timeA = a.timestamp || new Date().toISOString();
                     const timeB = b.timestamp || new Date().toISOString();
@@ -291,7 +284,6 @@ export default function LogScreen() {
                 setLastUpdate(new Date().toLocaleTimeString());
 
             } else {
-                // Online mode - manual refresh as backup to real-time listener
                 console.log('🔥 Online mode - Manual refresh as backup...');
 
                 try {
@@ -322,16 +314,19 @@ export default function LogScreen() {
                             cups_used: data.cups_used,
                             order_type: data.order_type,
                             updated_at: data.updated_at,
-                            notes: data.notes || ''
+                            notes: data.notes || '',
+                            // ✅ NEW: Map payment fields
+                            paymentMethod: data.payment_method || data.paymentMethod,
+                            cashAmount: data.cash_amount || data.cashAmount,
+                            change: data.change_amount || data.change,
+                            referenceNumber: data.reference_number || data.referenceNumber
                         };
                     });
 
                     allOrders = firebaseOrders;
 
-                    // Check if there's data in Firebase
                     setHasFirebaseData(firebaseOrders.length > 0);
 
-                    // Sort by timestamp
                     allOrders.sort((a, b) => {
                         const timeA = a.timestamp || new Date().toISOString();
                         const timeB = b.timestamp || new Date().toISOString();
@@ -345,11 +340,9 @@ export default function LogScreen() {
                 } catch (firebaseError) {
                     console.log('⚠️ Manual refresh failed, falling back to local storage:', firebaseError);
 
-                    // Fallback to local storage
                     const localOrders = await syncService.getPendingReceipts();
                     allOrders = localOrders;
 
-                    // Sort by timestamp
                     allOrders.sort((a, b) => {
                         const timeA = a.timestamp || new Date().toISOString();
                         const timeB = b.timestamp || new Date().toISOString();
@@ -364,13 +357,11 @@ export default function LogScreen() {
 
         } catch (error) {
             console.error('❌ Error loading orders:', error);
-            // Final fallback - try to get from local storage
             try {
                 const syncService = OfflineSyncService.getInstance();
                 const localOrders = await syncService.getPendingReceipts();
                 const filteredOrders = localOrders;
 
-                // Sort by timestamp
                 filteredOrders.sort((a, b) => {
                     const timeA = a.timestamp || new Date().toISOString();
                     const timeB = b.timestamp || new Date().toISOString();
@@ -389,7 +380,6 @@ export default function LogScreen() {
         }
     };
 
-    // Check if Firebase has data on component mount
     const checkFirebaseData = async () => {
         try {
             const connectionMode = await getConnectionMode();
@@ -468,7 +458,6 @@ export default function LogScreen() {
 
                             console.log('🗑️ Starting to delete all orders...');
 
-                            // STEP 1: DELETE FROM FIREBASE IF ONLINE
                             if (connectionMode === 'online') {
                                 try {
                                     console.log('🔥 Deleting orders from Firebase...');
@@ -488,15 +477,12 @@ export default function LogScreen() {
                                 }
                             }
 
-                            // STEP 2: DELETE FROM LOCAL STORAGE
                             try {
                                 console.log('📱 Deleting orders from Local Storage...');
 
-                                // Get current local orders to count them
                                 const localOrders = await syncService.getPendingReceipts();
                                 localDeletedCount = localOrders.length;
 
-                                // Clear local orders by saving empty array
                                 await syncService.setItem('pendingReceipts', JSON.stringify([]));
 
                                 console.log(`✅ Successfully deleted ${localDeletedCount} orders from Local Storage`);
@@ -504,7 +490,6 @@ export default function LogScreen() {
                                 console.error('❌ Error deleting from Local Storage:', localError);
                             }
 
-                            // STEP 3: SHOW SUCCESS MESSAGE AND RELOAD
                             let successMessage = '';
                             if (connectionMode === 'online') {
                                 successMessage = `Deleted ${firebaseDeletedCount} orders from Firebase and ${localDeletedCount} orders from Local Storage.`;
@@ -514,7 +499,6 @@ export default function LogScreen() {
 
                             Alert.alert('Success', successMessage);
 
-                            // Reload the orders list
                             await loadOrders();
 
                         } catch (error) {
@@ -529,10 +513,8 @@ export default function LogScreen() {
         );
     };
 
-    // showAllItems with date tracking for export
     const showAllItems = () => {
         try {
-            // Use Map to combine same items
             const itemsMap = new Map<string, {
                 name: string;
                 quantity: number;
@@ -544,10 +526,9 @@ export default function LogScreen() {
             }>();
 
             orders.forEach(order => {
-                // Only include paid orders for the items list
+                // Only include DONE orders for the items list
                 if (order.status === 'paid') {
                     order.items.forEach(item => {
-                        // Only include non-cancelled items
                         if (!item.cancelled) {
                             const itemKey = item.name.trim().toLowerCase();
                             const originalName = item.name;
@@ -582,7 +563,6 @@ export default function LogScreen() {
                 }
             });
 
-            // Convert Map to array and sort by name
             const groupedItems = Array.from(itemsMap.values()).sort((a, b) => 
                 a.name.localeCompare(b.name)
             );
@@ -595,25 +575,20 @@ export default function LogScreen() {
         }
     };
 
-    // NEW EXPORT FUNCTION - MATCHING try.tsx APPROACH
-    // Generate CSV content with grouped items (BY ITEM, not by order)
     const generateGroupedItemsCSV = (items: any[]): string => {
-        // Create CSV content with proper headers
         let csvContent = 'ITEMS,QNTY,PRICE OF THE ITEM,TOTAL SALES,DATE ORDERED\n';
 
         let grandTotalSales = 0;
         let totalQuantity = 0;
 
-        // Sort items by name
         const sortedItems = [...items].sort((a, b) => a.name.localeCompare(b.name));
 
         sortedItems.forEach((item) => {
-            // Clean item name - remove problematic characters
             const cleanItemName = item.name
-                .replace(/,/g, ' ')      // Remove commas
-                .replace(/"/g, "'")      // Replace double quotes with single
-                .replace(/\n/g, ' ')     // Remove new lines
-                .replace(/\r/g, ' ')     // Remove carriage returns
+                .replace(/,/g, ' ')
+                .replace(/"/g, "'")
+                .replace(/\n/g, ' ')
+                .replace(/\r/g, ' ')
                 .trim();
 
             const quantity = item.quantity;
@@ -627,7 +602,6 @@ export default function LogScreen() {
             totalQuantity += quantity;
         });
 
-        // Add summary section
         csvContent += '\n';
         csvContent += '"SUMMARY","","","",""\n';
         csvContent += `"Total Unique Items","${sortedItems.length}","","",""\n`;
@@ -639,292 +613,261 @@ export default function LogScreen() {
         return csvContent;
     };
 
+    const exportGroupedItemsToExcel = async () => {
+        if (allItems.length === 0) {
+            Alert.alert('No Data', 'There are no items to export.');
+            return;
+        }
 
-// ============== 100% WORKING EXPORT FUNCTION ==============
-const exportGroupedItemsToExcel = async () => {
-    if (allItems.length === 0) {
-        Alert.alert('No Data', 'There are no items to export.');
-        return;
-    }
-
-    setExportingItems(true);
-    
-    try {
-        // Request permission for Android
-        if (Platform.OS === 'android') {
-            const androidVersion = parseInt(String(Platform.Version), 10);
-            
-            if (androidVersion < 29) { // Below Android 10 needs permission
-                const granted = await PermissionsAndroid.request(
-                    PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
-                    {
-                        title: 'Storage Permission',
-                        message: 'App needs permission to save CSV files to Downloads folder',
-                        buttonPositive: 'OK',
-                        buttonNegative: 'Cancel',
+        setExportingItems(true);
+        
+        try {
+            if (Platform.OS === 'android') {
+                const androidVersion = parseInt(String(Platform.Version), 10);
+                
+                if (androidVersion < 29) {
+                    const granted = await PermissionsAndroid.request(
+                        PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
+                        {
+                            title: 'Storage Permission',
+                            message: 'App needs permission to save CSV files to Downloads folder',
+                            buttonPositive: 'OK',
+                            buttonNegative: 'Cancel',
+                        }
+                    );
+                    if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+                        Alert.alert('Permission Denied', 'Cannot save file without storage permission.');
+                        setExportingItems(false);
+                        return;
                     }
-                );
-                if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
-                    Alert.alert('Permission Denied', 'Cannot save file without storage permission.');
-                    setExportingItems(false);
-                    return;
                 }
             }
-        }
 
-        const csvContent = generateGroupedItemsCSV(allItems);
-        const timestamp = new Date().toISOString().split('T')[0];
-        const fileName = `KapeSpot_Items_Report_${timestamp}.csv`;
-        
-        // ============== DIRECT SAVE TO /storage/Download/ ==============
-        let filePath = '';
-        
-        if (Platform.OS === 'android') {
-            // Try multiple paths to find the working one
-            const possiblePaths = [
-                '/storage/Download', 
-                ReactNativeBlobUtil.fs.dirs.DownloadDir,
-            ];
+            const csvContent = generateGroupedItemsCSV(allItems);
+            const timestamp = new Date().toISOString().split('T')[0];
+            const fileName = `KapeSpot_Items_Report_${timestamp}.csv`;
             
-            let workingPath = '';
-            for (const path of possiblePaths) {
-                try {
-                    const folderExists = await ReactNativeBlobUtil.fs.exists(path);
-                    if (folderExists) {
-                        workingPath = path;
-                        console.log('✅ Found working path:', path);
-                        break;
+            let filePath = '';
+            
+            if (Platform.OS === 'android') {
+                const possiblePaths = [
+                    '/storage/Download', 
+                    ReactNativeBlobUtil.fs.dirs.DownloadDir,
+                ];
+                
+                let workingPath = '';
+                for (const path of possiblePaths) {
+                    try {
+                        const folderExists = await ReactNativeBlobUtil.fs.exists(path);
+                        if (folderExists) {
+                            workingPath = path;
+                            console.log('✅ Found working path:', path);
+                            break;
+                        }
+                    } catch (e) {
+                        console.log('Path not accessible:', path);
                     }
-                } catch (e) {
-                    console.log('Path not accessible:', path);
                 }
+                
+                if (!workingPath) {
+                    workingPath = '/storage/Download';
+                    try {
+                        await ReactNativeBlobUtil.fs.mkdir(workingPath);
+                    } catch (e) {
+                        console.log('Folder creation skipped:', e);
+                    }
+                }
+                
+                filePath = `${workingPath}/${fileName}`;
+            } else {
+                const dirs = ReactNativeBlobUtil.fs.dirs;
+                filePath = `${dirs.DocumentDir}/${fileName}`;
             }
             
-            // If no path found, use default
-            if (!workingPath) {
-                workingPath = '/storage/Download';
-                // Create folder if not exists
-                try {
-                    await ReactNativeBlobUtil.fs.mkdir(workingPath);
-                } catch (e) {
-                    console.log('Folder creation skipped:', e);
-                }
-            }
+            console.log('📁 Saving to:', filePath);
             
-            filePath = `${workingPath}/${fileName}`;
-        } else {
-            // iOS path
-            const dirs = ReactNativeBlobUtil.fs.dirs;
-            filePath = `${dirs.DocumentDir}/${fileName}`;
-        }
-        
-        console.log('📁 Saving to:', filePath);
-        
-        // Write the file
-        await ReactNativeBlobUtil.fs.writeFile(filePath, csvContent, 'utf8');
-        
-        // Verify file exists
-        const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
-        
-        if (!fileExists) {
-            throw new Error('File save failed - file not found after write');
-        }
-        
-        // Get file info
-        const fileInfo = await ReactNativeBlobUtil.fs.stat(filePath);
-        console.log('✅ File saved:', fileInfo);
-        
-        // Calculate totals
-        const totalUniqueItems = allItems.length;
-        const totalQuantitySold = allItems.reduce((sum, item) => sum + item.quantity, 0);
-        const grandTotalSales = allItems.reduce((sum, item) => sum + item.totalPrice, 0);
-        
-        // Show success with DOWNLOAD button
-        Alert.alert(
-            '✅ Export Successful!',
-            `📊 ${totalUniqueItems} unique items\n🥤 ${totalQuantitySold} servings\n💰 ₱${grandTotalSales.toFixed(2)}\n\n📄 ${fileName}\n📂 storage/Download/`,
-            [
-                {
-                    text: '💾 DOWNLOAD FILE',
-                    onPress: () => downloadFileNow(filePath, fileName)
-                },
-                {
-                    text: 'OK',
-                    style: 'default'
-                }
-            ]
-        );
-        
-    } catch (error: any) {
-        console.error('Export error:', error);
-        Alert.alert('Export Failed', error?.message || 'Unknown error occurred');
-    } finally {
-        setExportingItems(false);
-    }
-};
-
-// ============== DOWNLOAD FILE FUNCTION ==============
-const downloadFileNow = async (filePath: string, fileName: string) => {
-    try {
-        // Check if file exists
-        const exists = await ReactNativeBlobUtil.fs.exists(filePath);
-        
-        if (!exists) {
-            Alert.alert('Error', 'File not found. Please export again.');
-            return;
-        }
-        
-        if (Platform.OS === 'android') {
-            // For Android - trigger download manager
-            // This will show the system download notification
-            await ReactNativeBlobUtil.android.addCompleteDownload({
-                title: fileName,
-                description: 'KapeSpot Items Report',
-                mime: 'text/csv',
-                path: filePath,
-                showNotification: true,
-            });
+            await ReactNativeBlobUtil.fs.writeFile(filePath, csvContent, 'utf8');
             
-            Alert.alert(
-                '✅ Download Complete!',
-                `File saved to:\n📂 ${filePath}\n\nCheck your File Manager or Downloads app.`,
-                [{ text: 'OK' }]
-            );
-        } else {
-            // For iOS - share and save
-            await Sharing.shareAsync(filePath, {
-                mimeType: 'text/csv',
-                dialogTitle: 'Save CSV Report',
-                UTI: 'public.comma-separated-values-text'
-            });
-        }
-        
-    } catch (error: any) {
-        console.error('Download error:', error);
-        Alert.alert('Download Failed', error?.message || 'Unable to download file');
-    }
-};
-
-// Function to open downloaded file
-const openDownloadedFile = async (filePath: string) => {
-    try {
-        const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
-        
-        if (!fileExists) {
-            Alert.alert('File Not Found', 'The file has been moved or deleted.');
-            return;
-        }
-        
-        if (Platform.OS === 'android') {
-            await ReactNativeBlobUtil.android.actionViewIntent(filePath, 'text/csv');
-        } else {
-            // For iOS - use Sharing
-            await Sharing.shareAsync(filePath, {
-                mimeType: 'text/csv',
-                dialogTitle: 'Share CSV File',
-            });
-        }
-    } catch (error) {
-        console.error('Error opening file:', error);
-        Alert.alert('Cannot Open', 'Please use File Manager to open the file from Downloads folder.');
-    }
-};
-
-// Function to open Downloads folder directly
-const openDownloadsFolder = async () => {
-    try {
-        if (Platform.OS === 'android') {
-            const downloadsPath = ReactNativeBlobUtil.fs.dirs.DownloadDir;
-            await ReactNativeBlobUtil.android.actionViewIntent(downloadsPath, 'resource/folder');
-        } else {
-            Alert.alert(
-                'iOS Instructions',
-                'Open the Files app and go to Downloads folder to find your CSV file.',
-                [{ text: 'OK' }]
-            );
-        }
-    } catch (error) {
-        Alert.alert(
-            'Downloads Folder',
-            `Your file is saved in the Downloads folder.\n\nPath: ${ReactNativeBlobUtil.fs.dirs.DownloadDir}`,
-            [{ text: 'OK' }]
-        );
-    }
-};
-
-// NEW FUNCTION: Download file to device (forces download/save)
-const downloadFileToDevice = async (filePath: string, fileName: string) => {
-    try {
-        // Check if file exists
-        const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
-        
-        if (!fileExists) {
-            Alert.alert('File Not Found', 'The file does not exist. Please export again.');
-            return;
-        }
-
-        // For Android - trigger download notification
-        if (Platform.OS === 'android') {
-            // This will show in the device's download manager
-            await ReactNativeBlobUtil.android.actionViewIntent(filePath, 'text/csv');
-            
-            Alert.alert(
-                '✅ Download Complete!',
-                `File "${fileName}" has been saved to your Downloads folder.\n\nYou can find it in:\n• File Manager > Downloads\n• Download Manager app`,
-                [{ text: 'OK' }]
-            );
-        } else {
-            // For iOS - share the file
-            const shareOptions = {
-                title: 'Save CSV File',
-                url: filePath,
-                type: 'text/csv'
-            };
-            await Share.share(shareOptions);
-        }
-    } catch (error) {
-        console.error('Download error:', error);
-        Alert.alert(
-            'Download Failed',
-            'Unable to download file. Please check storage permissions.'
-        );
-    }
-};
-
-    // Helper function to open file manager (updated for better Android support)
-const openFileManager = async (filePath: string) => {
-    try {
-        if (Platform.OS === 'android') {
-            // Check if file exists first
             const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
             
             if (!fileExists) {
-                Alert.alert('File Not Found', 'The file no longer exists. Please export again.');
+                throw new Error('File save failed - file not found after write');
+            }
+            
+            const fileInfo = await ReactNativeBlobUtil.fs.stat(filePath);
+            console.log('✅ File saved:', fileInfo);
+            
+            const totalUniqueItems = allItems.length;
+            const totalQuantitySold = allItems.reduce((sum, item) => sum + item.quantity, 0);
+            const grandTotalSales = allItems.reduce((sum, item) => sum + item.totalPrice, 0);
+            
+            Alert.alert(
+                '✅ Export Successful!',
+                `📊 ${totalUniqueItems} unique items\n🥤 ${totalQuantitySold} servings\n💰 ₱${grandTotalSales.toFixed(2)}\n\n📄 ${fileName}\n📂 storage/Download/`,
+                [
+                    {
+                        text: '💾 DOWNLOAD FILE',
+                        onPress: () => downloadFileNow(filePath, fileName)
+                    },
+                    {
+                        text: 'OK',
+                        style: 'default'
+                    }
+                ]
+            );
+            
+        } catch (error: any) {
+            console.error('Export error:', error);
+            Alert.alert('Export Failed', error?.message || 'Unknown error occurred');
+        } finally {
+            setExportingItems(false);
+        }
+    };
+
+    const downloadFileNow = async (filePath: string, fileName: string) => {
+        try {
+            const exists = await ReactNativeBlobUtil.fs.exists(filePath);
+            
+            if (!exists) {
+                Alert.alert('Error', 'File not found. Please export again.');
                 return;
             }
             
-            // For Android - try to open the file directly
-            await ReactNativeBlobUtil.android.actionViewIntent(filePath, 'text/csv');
-        } else {
-            // For iOS - share the file
-            const shareOptions = {
-                title: 'Share CSV File',
-                url: `file://${filePath}`,
-                type: 'text/csv'
-            };
-            await Share.share(shareOptions);
+            if (Platform.OS === 'android') {
+                await ReactNativeBlobUtil.android.addCompleteDownload({
+                    title: fileName,
+                    description: 'KapeSpot Items Report',
+                    mime: 'text/csv',
+                    path: filePath,
+                    showNotification: true,
+                });
+                
+                Alert.alert(
+                    '✅ Download Complete!',
+                    `File saved to:\n📂 ${filePath}\n\nCheck your File Manager or Downloads app.`,
+                    [{ text: 'OK' }]
+                );
+            } else {
+                await Sharing.shareAsync(filePath, {
+                    mimeType: 'text/csv',
+                    dialogTitle: 'Save CSV Report',
+                    UTI: 'public.comma-separated-values-text'
+                });
+            }
+            
+        } catch (error: any) {
+            console.error('Download error:', error);
+            Alert.alert('Download Failed', error?.message || 'Unable to download file');
         }
-    } catch (error) {
-        console.error('Error opening file manager:', error);
-        // Fallback: Show detailed instructions
-        const fileName = filePath.split('/').pop();
-        Alert.alert(
-            '📁 File Location',
-            `Your CSV file has been saved to:\n\n📂 Downloads folder\n📄 File: ${fileName}\n\nTo access it:\n1. Open your File Manager app\n2. Navigate to Downloads folder\n3. Look for ${fileName}`,
-            [{ text: 'OK' }]
-        );
-    }
-};
+    };
+
+    const openDownloadedFile = async (filePath: string) => {
+        try {
+            const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
+            
+            if (!fileExists) {
+                Alert.alert('File Not Found', 'The file has been moved or deleted.');
+                return;
+            }
+            
+            if (Platform.OS === 'android') {
+                await ReactNativeBlobUtil.android.actionViewIntent(filePath, 'text/csv');
+            } else {
+                await Sharing.shareAsync(filePath, {
+                    mimeType: 'text/csv',
+                    dialogTitle: 'Share CSV File',
+                });
+            }
+        } catch (error) {
+            console.error('Error opening file:', error);
+            Alert.alert('Cannot Open', 'Please use File Manager to open the file from Downloads folder.');
+        }
+    };
+
+    const openDownloadsFolder = async () => {
+        try {
+            if (Platform.OS === 'android') {
+                const downloadsPath = ReactNativeBlobUtil.fs.dirs.DownloadDir;
+                await ReactNativeBlobUtil.android.actionViewIntent(downloadsPath, 'resource/folder');
+            } else {
+                Alert.alert(
+                    'iOS Instructions',
+                    'Open the Files app and go to Downloads folder to find your CSV file.',
+                    [{ text: 'OK' }]
+                );
+            }
+        } catch (error) {
+            Alert.alert(
+                'Downloads Folder',
+                `Your file is saved in the Downloads folder.\n\nPath: ${ReactNativeBlobUtil.fs.dirs.DownloadDir}`,
+                [{ text: 'OK' }]
+            );
+        }
+    };
+
+    const downloadFileToDevice = async (filePath: string, fileName: string) => {
+        try {
+            const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
+            
+            if (!fileExists) {
+                Alert.alert('File Not Found', 'The file does not exist. Please export again.');
+                return;
+            }
+
+            if (Platform.OS === 'android') {
+                await ReactNativeBlobUtil.android.actionViewIntent(filePath, 'text/csv');
+                
+                Alert.alert(
+                    '✅ Download Complete!',
+                    `File "${fileName}" has been saved to your Downloads folder.\n\nYou can find it in:\n• File Manager > Downloads\n• Download Manager app`,
+                    [{ text: 'OK' }]
+                );
+            } else {
+                const shareOptions = {
+                    title: 'Save CSV File',
+                    url: filePath,
+                    type: 'text/csv'
+                };
+                await Share.share(shareOptions);
+            }
+        } catch (error) {
+            console.error('Download error:', error);
+            Alert.alert(
+                'Download Failed',
+                'Unable to download file. Please check storage permissions.'
+            );
+        }
+    };
+
+    const openFileManager = async (filePath: string) => {
+        try {
+            if (Platform.OS === 'android') {
+                const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
+                
+                if (!fileExists) {
+                    Alert.alert('File Not Found', 'The file no longer exists. Please export again.');
+                    return;
+                }
+                
+                await ReactNativeBlobUtil.android.actionViewIntent(filePath, 'text/csv');
+            } else {
+                const shareOptions = {
+                    title: 'Share CSV File',
+                    url: `file://${filePath}`,
+                    type: 'text/csv'
+                };
+                await Share.share(shareOptions);
+            }
+        } catch (error) {
+            console.error('Error opening file manager:', error);
+            const fileName = filePath.split('/').pop();
+            Alert.alert(
+                '📁 File Location',
+                `Your CSV file has been saved to:\n\n📂 Downloads folder\n📄 File: ${fileName}\n\nTo access it:\n1. Open your File Manager app\n2. Navigate to Downloads folder\n3. Look for ${fileName}`,
+                [{ text: 'OK' }]
+            );
+        }
+    };
 
     const closeItemsModal = () => {
         setShowItemsModal(false);
@@ -966,6 +909,16 @@ const openFileManager = async (filePath: string) => {
         }
     };
 
+    // NEW: Get display label for status (PAID → DONE, UNPAID → PENDING)
+    const getStatusLabel = (status: string) => {
+        switch (status) {
+            case 'paid': return 'DONE';
+            case 'unpaid': return 'PENDING';
+            case 'cancelled': return 'CANCELLED';
+            default: return status.toUpperCase();
+        }
+    };
+
     const formatDateTime = (timestamp: string) => {
         try {
             const date = new Date(timestamp);
@@ -991,7 +944,6 @@ const openFileManager = async (filePath: string) => {
         return items.filter(item => !item.cancelled).length;
     };
 
-    // Render orders in 2-column grid - similar to POS menu items
     const renderOrdersGrid = () => {
         if (loading) {
             return (
@@ -1012,13 +964,12 @@ const openFileManager = async (filePath: string) => {
                     <ThemedText style={styles.emptySubtext}>
                         {filter === 'all'
                             ? 'No orders yet'
-                            : `No ${filter} orders found`}
+                            : `No ${getStatusLabel(filter)} orders found`}
                     </ThemedText>
                 </ThemedView>
             );
         }
 
-        // Create rows with 2 orders per row (like POS menu items)
         const rows = [];
         for (let i = 0; i < filteredOrders.length; i += 2) {
             const rowOrders = filteredOrders.slice(i, i + 2);
@@ -1030,7 +981,6 @@ const openFileManager = async (filePath: string) => {
                             style={styles.orderCard}
                             onPress={() => openOrderModal(order)}
                         >
-                            {/* Order Header */}
                             <ThemedView style={styles.orderHeader}>
                                 <ThemedText style={styles.orderId}>
                                     #{getOrderNumberIndicator(filteredOrders, order.orderId)}
@@ -1038,17 +988,15 @@ const openFileManager = async (filePath: string) => {
                                 <ThemedView style={[styles.statusBadge, { backgroundColor: getStatusColor(order.status) }]}>
                                     <Feather name={getStatusIcon(order.status)} size={10} color="#FFFEEA" />
                                     <ThemedText style={styles.statusText}>
-                                        {order.status.toUpperCase()}
+                                        {getStatusLabel(order.status)}
                                     </ThemedText>
                                 </ThemedView>
                             </ThemedView>
 
-                            {/* Customer Name */}
                             <ThemedText style={styles.customerName} numberOfLines={1}>
                                 {order.customerName}
                             </ThemedText>
 
-                            {/* Order Type Indicator */}
                             {order.order_type && (
                                 <ThemedView style={styles.orderTypeTag}>
                                     <Feather 
@@ -1062,7 +1010,6 @@ const openFileManager = async (filePath: string) => {
                                 </ThemedView>
                             )}
 
-                            {/* Notes Section in Order Card */}
                             {order.notes && order.notes.trim() !== '' && (
                                 <ThemedView style={styles.notesTag}>
                                     <Feather name="message-square" size={8} color="#874E3B" />
@@ -1072,7 +1019,6 @@ const openFileManager = async (filePath: string) => {
                                 </ThemedView>
                             )}
 
-                            {/* Items Summary */}
                             <ThemedView style={styles.itemDisplay}>
                                 <ThemedText style={styles.mainItem} numberOfLines={2}>
                                     {getFirstItemName(order.items)}
@@ -1092,7 +1038,6 @@ const openFileManager = async (filePath: string) => {
                                 </ThemedText>
                             </ThemedView>
 
-                            {/* Order Total */}
                             <ThemedView style={styles.totalSection}>
                                 <ThemedText style={styles.totalLabel}>Total:</ThemedText>
                                 <ThemedText style={styles.orderTotal}>
@@ -1100,7 +1045,6 @@ const openFileManager = async (filePath: string) => {
                                 </ThemedText>
                             </ThemedView>
 
-                            {/* Cups Used (for take-out orders) */}
                             {order.order_type === 'take-out' && order.cups_used && order.cups_used > 0 && (
                                 <ThemedView style={styles.cupsTag}>
                                     <Feather name="coffee" size={8} color="#874E3B" />
@@ -1110,7 +1054,6 @@ const openFileManager = async (filePath: string) => {
                                 </ThemedView>
                             )}
 
-                            {/* View Button */}
                             <TouchableOpacity
                                 style={styles.viewButton}
                                 onPress={() => openOrderModal(order)}
@@ -1121,7 +1064,6 @@ const openFileManager = async (filePath: string) => {
                             </TouchableOpacity>
                         </TouchableOpacity>
                     ))}
-                    {/* Fill empty slot if only 1 order in row */}
                     {rowOrders.length < 2 && (
                         <ThemedView style={styles.emptyCard} />
                     )}
@@ -1142,7 +1084,6 @@ const openFileManager = async (filePath: string) => {
                 resizeMode="cover"
             >
                 <ThemedView style={styles.content}>
-                    {/* Header Container */}
                     <ThemedView style={styles.headerContainer}>
                         <ThemedView style={styles.headerSection}>
                             <ThemedView style={styles.headerTop}>
@@ -1171,7 +1112,7 @@ const openFileManager = async (filePath: string) => {
                                 </ThemedView>
                             </ThemedView>
 
-                            {/* Filter Buttons - ALL STATUSES */}
+                            {/* Filter Buttons - CHANGED PAID→DONE, UNPAID→PENDING */}
                             <ThemedView style={styles.filterContainer}>
                                 <TouchableOpacity
                                     style={[
@@ -1201,7 +1142,7 @@ const openFileManager = async (filePath: string) => {
                                         styles.filterButtonText,
                                         filter === 'unpaid' && styles.filterButtonTextActive
                                     ]}>
-                                        UNPAID
+                                        PENDING
                                     </Text>
                                 </TouchableOpacity>
 
@@ -1217,7 +1158,7 @@ const openFileManager = async (filePath: string) => {
                                         styles.filterButtonText,
                                         filter === 'paid' && styles.filterButtonTextActive
                                     ]}>
-                                        PAID
+                                        DONE
                                     </Text>
                                 </TouchableOpacity>
 
@@ -1240,7 +1181,6 @@ const openFileManager = async (filePath: string) => {
                         </ThemedView>
                     </ThemedView>
 
-                    {/* Orders Grid Container - 2 COLUMN LAYOUT */}
                     <ThemedView style={styles.ordersContainer}>
                         <ScrollView
                             style={styles.scrollView}
@@ -1274,7 +1214,7 @@ const openFileManager = async (filePath: string) => {
                                         <ThemedView style={[styles.modalStatusBadge, { backgroundColor: getStatusColor(selectedOrder?.status || '') }]}>
                                             <Feather name={getStatusIcon(selectedOrder?.status || '')} size={14} color="#FFFEEA" />
                                             <ThemedText style={styles.modalStatusText}>
-                                                {selectedOrder?.status.toUpperCase()}
+                                                {getStatusLabel(selectedOrder?.status || '')}
                                             </ThemedText>
                                         </ThemedView>
                                         <TouchableOpacity onPress={closeOrderModal}>
@@ -1298,7 +1238,6 @@ const openFileManager = async (filePath: string) => {
                                         </ThemedText>
                                     </ThemedView>
 
-                                    {/* Order Type in Modal */}
                                     {selectedOrder?.order_type && (
                                         <ThemedView style={styles.orderTypeSection}>
                                             <ThemedText style={styles.orderTypeLabel}>Order Type:</ThemedText>
@@ -1318,7 +1257,6 @@ const openFileManager = async (filePath: string) => {
                                         </ThemedView>
                                     )}
 
-                                    {/* Notes Section in Modal */}
                                     {selectedOrder?.notes && selectedOrder.notes.trim() !== '' && (
                                         <ThemedView style={styles.modalNotesSection}>
                                             <ThemedView style={styles.modalNotesHeader}>
@@ -1333,7 +1271,6 @@ const openFileManager = async (filePath: string) => {
                                         </ThemedView>
                                     )}
 
-                                    {/* Cups Used in Modal */}
                                     {selectedOrder?.order_type === 'take-out' && selectedOrder?.cups_used && selectedOrder.cups_used > 0 && (
                                         <ThemedView style={styles.cupsSection}>
                                             <ThemedText style={styles.cupsLabel}>Cups Used:</ThemedText>
@@ -1383,17 +1320,37 @@ const openFileManager = async (filePath: string) => {
                                         </ScrollView>
                                     </ThemedView>
 
-                                    <ThemedView style={styles.totalSectionModal}>
-                                        <ThemedView style={styles.subtotalSection}>
-                                            <ThemedText style={styles.subtotalLabel}>Subtotal:</ThemedText>
-                                            <ThemedText style={styles.subtotalAmount}>
+                                    {/* ✅ UPDATED: SUBTOTAL, PAYMENT INFO, & CHANGE */}
+                                    <ThemedView style={styles.paymentDetailsSection}>
+                                        <ThemedView style={styles.paymentDetailRow}>
+                                            <ThemedText style={styles.paymentDetailLabel}>SUB TOTAL:</ThemedText>
+                                            <ThemedText style={styles.paymentDetailValue}>
                                                 ₱{selectedOrder?.subtotal.toFixed(2)}
                                             </ThemedText>
                                         </ThemedView>
-                                        <ThemedView style={styles.finalTotalSection}>
-                                            <ThemedText style={styles.totalLabelModal}>Total Amount:</ThemedText>
-                                            <ThemedText style={styles.totalAmount}>
-                                                ₱{selectedOrder?.total.toFixed(2)}
+
+                                        {selectedOrder?.paymentMethod === 'cash' ? (
+                                            <ThemedView style={styles.paymentDetailRow}>
+                                                <ThemedText style={styles.paymentDetailLabel}>CASH:</ThemedText>
+                                                <ThemedText style={styles.paymentDetailValue}>
+                                                    ₱{selectedOrder.cashAmount?.toFixed(2) || '0.00'}
+                                                </ThemedText>
+                                            </ThemedView>
+                                        ) : selectedOrder?.paymentMethod === 'e-wallet' ? (
+                                            <ThemedView style={styles.paymentDetailRow}>
+                                                <ThemedText style={styles.paymentDetailLabel}>REFERENCE NO.:</ThemedText>
+                                                <ThemedText style={styles.paymentDetailValue}>
+                                                    {selectedOrder.referenceNumber || 'N/A'}
+                                                </ThemedText>
+                                            </ThemedView>
+                                        ) : null}
+
+                                        <ThemedView style={[styles.paymentDetailRow, styles.changeRowModal]}>
+                                            <ThemedText style={styles.paymentDetailLabel}>CHANGE:</ThemedText>
+                                            <ThemedText style={styles.changeValueModal}>
+                                                ₱{selectedOrder?.paymentMethod === 'cash'
+                                                    ? (selectedOrder?.change?.toFixed(2) || '0.00')
+                                                    : '0.00'}
                                             </ThemedText>
                                         </ThemedView>
                                     </ThemedView>
@@ -1402,7 +1359,7 @@ const openFileManager = async (filePath: string) => {
                         </ThemedView>
                     </Modal>
 
-                    {/* All Items List Modal - WITH UPDATED EXPORT BUTTON */}
+                    {/* All Items List Modal */}
                     <Modal
                         visible={showItemsModal}
                         animationType="slide"
@@ -1422,7 +1379,6 @@ const openFileManager = async (filePath: string) => {
                                         </ThemedText>
                                     </ThemedView>
                                     <ThemedView style={styles.modalHeaderRight}>
-                                        {/* Export to Excel Button - UPDATED to use new export function */}
                                         <TouchableOpacity
                                             style={[styles.exportItemsButton, exportingItems && styles.exportButtonDisabled]}
                                             onPress={exportGroupedItemsToExcel}
@@ -1557,10 +1513,9 @@ const styles = StyleSheet.create({
     },
     filterButtonActive: {
         backgroundColor: '#854442',
-        borderColor: '#854442',
     },
     filterButtonText: {
-        fontSize: 12,
+        fontSize: 11,
         fontWeight: 'bold',
         color: '#874E3B',
     },
@@ -1571,35 +1526,35 @@ const styles = StyleSheet.create({
         width: 40,
         height: 40,
         borderRadius: 8,
-        backgroundColor: '#854442',
+        backgroundColor: '#874E3B',
         justifyContent: 'center',
         alignItems: 'center',
         borderWidth: 1,
-        borderColor: '#F5E6D3',
+        borderColor: '#FFFEEA',
     },
     itemsButton: {
         width: 40,
         height: 40,
         borderRadius: 8,
-        backgroundColor: '#854442',
+        backgroundColor: '#874E3B',
         justifyContent: 'center',
         alignItems: 'center',
         borderWidth: 1,
-        borderColor: '#F5E6D3',
+        borderColor: '#FFFEEA',
     },
     deleteButton: {
         width: 40,
         height: 40,
         borderRadius: 8,
-        backgroundColor: '#854442',
+        backgroundColor: '#DC2626',
         justifyContent: 'center',
         alignItems: 'center',
         borderWidth: 1,
-        borderColor: '#F5E6D3',
+        borderColor: '#FFFEEA',
     },
     ordersContainer: {
         flex: 1,
-        backgroundColor: "rgba(223, 204, 175, 0.7)",
+        backgroundColor: "rgba(255, 254, 234, 0.85)",
         borderRadius: 12,
         borderWidth: 1,
         borderColor: '#854442',
@@ -1614,21 +1569,18 @@ const styles = StyleSheet.create({
     ordersRow: {
         flexDirection: 'row',
         justifyContent: 'space-between',
-        marginBottom: 12,
+        marginBottom: 8,
         backgroundColor: 'transparent',
     },
     orderCard: {
         width: CARD_WIDTH,
         backgroundColor: "#FFFEEA",
         borderRadius: 12,
-        padding: 10,
+        padding: 12,
         borderWidth: 2,
-        borderColor: '#F5E6D3',
+        borderColor: '#854442',
         shadowColor: '#000',
-        shadowOffset: {
-            width: 0,
-            height: 2,
-        },
+        shadowOffset: { width: 0, height: 2 },
         shadowOpacity: 0.1,
         shadowRadius: 3.84,
         elevation: 5,
@@ -1640,25 +1592,23 @@ const styles = StyleSheet.create({
     orderHeader: {
         flexDirection: 'row',
         justifyContent: 'space-between',
-        alignItems: 'flex-start',
+        alignItems: 'center',
         marginBottom: 6,
-        backgroundColor: 'transparent'
+        backgroundColor: 'transparent',
     },
     orderId: {
-        fontSize: 15,
+        fontSize: 12,
         fontWeight: 'bold',
-        color: '#854442',
+        color: '#874E3B',
         fontFamily: 'LobsterTwoRegular',
-        flex: 1,       
     },
     statusBadge: {
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 2,
         paddingHorizontal: 6,
-        paddingVertical: 2,
+        paddingVertical: 3,
         borderRadius: 6,
-        marginLeft: 4,
+        gap: 4,
     },
     statusText: {
         color: '#FFFEEA',
@@ -1666,21 +1616,21 @@ const styles = StyleSheet.create({
         fontWeight: 'bold',
     },
     customerName: {
-        fontSize: 15,
-        fontWeight: '700',
-        color: '#854442',
+        fontSize: 11,
+        fontWeight: '600',
+        color: '#5A3921',
         marginBottom: 4,
     },
     orderTypeTag: {
         flexDirection: 'row',
         alignItems: 'center',
-        backgroundColor: '#874E3B',
+        alignSelf: 'flex-start',
+        gap: 4,
         paddingHorizontal: 6,
         paddingVertical: 2,
-        borderRadius: 4,
-        alignSelf: 'flex-start',
+        borderRadius: 8,
+        backgroundColor: '#874E3B',
         marginBottom: 4,
-        gap: 4,
     },
     orderTypeTagText: {
         color: '#FFFEEA',
@@ -1691,39 +1641,32 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         alignItems: 'center',
         backgroundColor: '#FFF3E0',
+        borderRadius: 6,
         paddingHorizontal: 6,
         paddingVertical: 3,
-        borderRadius: 4,
-        alignSelf: 'flex-start',
         marginBottom: 4,
         gap: 4,
         borderWidth: 1,
         borderColor: '#D4A574',
-        maxWidth: '100%',
     },
     notesTagText: {
-        color: '#874E3B',
         fontSize: 8,
-        fontWeight: '500',
+        color: '#874E3B',
         flex: 1,
-        flexWrap: 'wrap',
-    },
-    orderDate: {
-        fontSize: 10,
-        color: '#8B7355',
-        marginBottom: 6,
         fontStyle: 'italic',
     },
     itemDisplay: {
-        flex: 1,
-        marginTop: 2,
         justifyContent: 'center',
         marginBottom: 6,
+        backgroundColor: "#fffecaF2",
+        borderWidth: 1,
+        borderColor: '#854442',
+        borderRadius: 12,
+        padding: 6,
         minHeight: 50,
-        backgroundColor: 'transparent'
     },
     mainItem: {
-        fontSize: 13,
+        fontSize: 10,
         fontWeight: 'bold',
         color: '#874E3B',
         marginBottom: 2,
@@ -1735,7 +1678,6 @@ const styles = StyleSheet.create({
         color: '#8B7355',
         fontStyle: 'italic',
         textAlign: 'center',
-        marginBottom: 2,
     },
     cancelledText: {
         fontSize: 8,
@@ -1745,54 +1687,50 @@ const styles = StyleSheet.create({
         marginBottom: 2,
     },
     totalItems: {
-        fontSize: 8,
-        color: '#5A3921',
-        fontWeight: '600',
+        fontSize: 7,
+        color: '#8B7355',
         textAlign: 'center',
     },
     totalSection: {
         flexDirection: 'row',
         justifyContent: 'space-between',
         alignItems: 'center',
-        marginBottom: 2,
+        marginBottom: 6,
         paddingTop: 4,
         borderTopWidth: 1,
         borderTopColor: '#E8D8C8',
         backgroundColor: 'transparent'
     },
     totalLabel: {
-        fontSize: 15,
-        color: '#854442',
-        fontWeight: '600',
+        fontSize: 11,
+        color: '#5A3921',
+        fontWeight: '600'
     },
     orderTotal: {
-        fontSize: 15,
+        fontSize: 12,
         fontWeight: 'bold',
-        color: '#854442',
+        color: '#874E3B'
     },
     cupsTag: {
         flexDirection: 'row',
         alignItems: 'center',
-        backgroundColor: '#F5E6D3',
-        paddingHorizontal: 6,
-        paddingVertical: 2,
-        borderRadius: 4,
-        alignSelf: 'flex-start',
-        marginBottom: 6,
+        justifyContent: 'center',
+        marginBottom: 4,
         gap: 4,
+        backgroundColor: 'transparent'
     },
     cupsTagText: {
-        color: '#874E3B',
         fontSize: 8,
-        fontWeight: 'bold',
+        color: '#874E3B',
+        fontWeight: '500',
     },
     viewButton: {
-        backgroundColor: '#874E3B',
+        backgroundColor: '#D4A574',
         paddingVertical: 6,
         borderRadius: 6,
         alignItems: 'center',
         borderWidth: 1,
-        borderColor: '#6B3E2D',
+        borderColor: '#B08C5F',
     },
     viewButtonText: {
         color: '#FFFEEA',
@@ -1805,9 +1743,9 @@ const styles = StyleSheet.create({
         width: '100%',
         backgroundColor: 'transparent'
     },
-    loadingContainers:{
-        color: '#854442',
-        marginTop: 10
+    loadingContainers: {
+        color: '#874E3B',
+        marginTop: 10,
     },
     emptyContainer: {
         flex: 1,
@@ -1824,7 +1762,7 @@ const styles = StyleSheet.create({
         fontSize: 16,
         color: '#874E3B',
         marginTop: 12,
-        textAlign: 'center'
+        textAlign: 'center',
     },
     emptySubtext: {
         fontSize: 12,
@@ -1837,43 +1775,7 @@ const styles = StyleSheet.create({
         backgroundColor: 'rgba(0, 0, 0, 0.5)',
         justifyContent: 'center',
         alignItems: 'center',
-        padding: 10,
-    },
-    modalHeader: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'flex-start',
         padding: 20,
-        backgroundColor: '#F5E6D3',
-        borderBottomWidth: 1,
-        borderBottomColor: '#854442',
-    },
-    modalHeaderLeft: {
-        flex: 1,
-        backgroundColor: 'transparent'
-    },
-    modalHeaderRight: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        backgroundColor: 'transparent'
-    },
-    modalTitleContainer: {
-        flex: 1,
-        backgroundColor: 'transparent'
-    },
-    modalStatusBadge: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 4,
-        paddingHorizontal: 8,
-        paddingVertical: 4,
-        borderRadius: 6,
-    },
-    modalStatusText: {
-        color: '#FFFEEA',
-        fontSize: 10,
-        fontWeight: 'bold',
     },
     orderModal: {
         width: '100%',
@@ -1884,58 +1786,106 @@ const styles = StyleSheet.create({
         borderColor: '#854442',
         overflow: 'hidden',
         maxHeight: '90%',
-        height: 'auto',
+    },
+    itemsModal: {
+        width: '100%',
+        maxWidth: 400,
+        maxHeight: '85%',
+        backgroundColor: '#FFFEEA',
+        borderRadius: 16,
+        borderWidth: 2,
+        borderColor: '#854442',
+        overflow: 'hidden',
+    },
+    modalHeader: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        padding: 16,
+        backgroundColor: '#F5E6D3',
+        borderBottomWidth: 1,
+        borderBottomColor: '#854442',
+    },
+    modalTitleContainer: {
+        flex: 1,
+        backgroundColor: 'transparent',
     },
     modalTitle: {
-        fontSize: 20,
+        fontSize: 16,
         fontWeight: 'bold',
-        color: '#854442',
+        color: '#874E3B',
         fontFamily: 'LobsterTwoRegular',
-        marginBottom: 4,
-        backgroundColor: 'transparent'
+    },
+    modalSubtitle: {
+        fontSize: 10,
+        color: '#8B7355',
+        marginTop: 2,
+    },
+    modalHeaderRight: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 12,
+        backgroundColor: 'transparent',
+    },
+    modalHeaderLeft: {
+        flex: 1,
+        backgroundColor: 'transparent',
+    },
+    modalStatusBadge: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: 8,
+        gap: 4,
+    },
+    modalStatusText: {
+        color: '#FFFEEA',
+        fontSize: 10,
+        fontWeight: 'bold',
     },
     modalContent: {
-        padding: 20,
-        backgroundColor: 'transparent'
+        padding: 16,
+        backgroundColor: 'transparent',
     },
     customerSection: {
         marginBottom: 12,
-        backgroundColor: 'transparent'
+        backgroundColor: 'transparent',
     },
     customerLabel: {
-        fontSize: 14,
-        color: '#854442',
+        fontSize: 12,
+        color: '#8B7355',
         marginBottom: 4,
     },
     customerInfo: {
-        fontSize: 20,
-        fontWeight: '700',
-        color: '#854442',
+        fontSize: 16,
+        fontWeight: '600',
+        color: '#5A3921',
     },
     timeSection: {
         marginBottom: 12,
-        backgroundColor: 'transparent'
+        backgroundColor: 'transparent',
     },
     timeLabel: {
-        fontSize: 14,
-        color: '#854442',
+        fontSize: 12,
+        color: '#8B7355',
         marginBottom: 4,
     },
     timeInfo: {
-        fontSize: 16,
+        fontSize: 14,
         fontWeight: '600',
-        color: '#854442',
+        color: '#5A3921',
     },
     orderTypeSection: {
         flexDirection: 'row',
         alignItems: 'center',
+        gap: 10,
         marginBottom: 12,
-        gap: 8,
-        backgroundColor: 'transparent'
+        backgroundColor: 'transparent',
     },
     orderTypeLabel: {
-        fontSize: 16,
-        color: '#854442',
+        fontSize: 12,
+        color: '#8B7355',
     },
     orderTypeBadgeModal: {
         flexDirection: 'row',
@@ -1980,7 +1930,7 @@ const styles = StyleSheet.create({
     modalNotesContent: {
         paddingHorizontal: 10,
         paddingVertical: 8,
-        backgroundColor: 'transparent'
+        backgroundColor: 'transparent',
     },
     modalNotesText: {
         fontSize: 12,
@@ -1991,35 +1941,32 @@ const styles = StyleSheet.create({
     cupsSection: {
         flexDirection: 'row',
         alignItems: 'center',
-        marginBottom: 16,
-        gap: 8,
-        backgroundColor: '#F5E6D3',
-        padding: 8,
-        borderRadius: 8,
+        gap: 10,
+        marginBottom: 12,
+        backgroundColor: 'transparent',
     },
     cupsLabel: {
-        fontSize: 14,
-        color: '#874E3B',
-        fontWeight: 'bold',
-    },
-    cupsValue: {
-        fontSize: 16,
-        fontWeight: 'bold',
-        color: '#874E3B',
-    },
-    itemsSection: {
-        marginBottom: 20,
-        backgroundColor: 'transparent'
-    },
-    modalSubtitle: {
         fontSize: 12,
         color: '#8B7355',
-        marginTop: 2,
+    },
+    cupsValue: {
+        fontSize: 14,
+        fontWeight: '600',
+        color: '#5A3921',
+    },
+    itemsSection: {
+        marginBottom: 16,
+        backgroundColor: 'transparent',
     },
     itemsLabel: {
         fontSize: 14,
-        color: '#8B7355',
+        fontWeight: 'bold',
+        color: '#874E3B',
         marginBottom: 8,
+    },
+    itemsScrollView: {
+        maxHeight: 180,
+        backgroundColor: 'transparent',
     },
     itemRow: {
         flexDirection: 'row',
@@ -2028,20 +1975,21 @@ const styles = StyleSheet.create({
         paddingVertical: 8,
         borderBottomWidth: 1,
         borderBottomColor: '#E8D8C8',
-        backgroundColor: 'transparent'
+        backgroundColor: 'transparent',
     },
     itemInfo: {
         flex: 1,
-        backgroundColor: 'transparent'
+        backgroundColor: 'transparent',
     },
     itemName: {
-        fontSize: 14,
+        fontSize: 13,
         color: '#5A3921',
-        marginBottom: 2,
+        fontWeight: '500',
     },
     itemPrice: {
-        fontSize: 12,
+        fontSize: 11,
         color: '#8B7355',
+        marginTop: 2,
     },
     itemCancelled: {
         textDecorationLine: 'line-through',
@@ -2050,157 +1998,61 @@ const styles = StyleSheet.create({
     },
     quantitySection: {
         alignItems: 'flex-end',
-        backgroundColor: 'transparent'
+        backgroundColor: 'transparent',
     },
     itemQuantity: {
+        fontSize: 12,
+        fontWeight: '600',
+        color: '#874E3B',
+    },
+    itemTotal: {
+        fontSize: 12,
+        fontWeight: 'bold',
+        color: '#874E3B',
+        marginTop: 2,
+    },
+    paymentDetailsSection: {
+        backgroundColor: '#F5E6D3',
+        borderRadius: 8,
+        padding: 12,
+        marginBottom: 8,
+        borderWidth: 1,
+        borderColor: '#854442',
+    },
+    paymentDetailRow: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginBottom: 6,
+        backgroundColor: '#F5E6D3',
+    },
+    paymentDetailLabel: {
         fontSize: 14,
         fontWeight: '600',
         color: '#874E3B',
-        marginBottom: 2,
     },
-    itemTotal: {
+    paymentDetailValue: {
         fontSize: 14,
         fontWeight: 'bold',
         color: '#5A3921',
     },
-    totalSectionModal: {
-        borderTopWidth: 2,
-        borderTopColor: '#854442',
-        paddingTop: 16,
-        backgroundColor: 'transparent'
-    },
-    subtotalSection: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        marginBottom: 8,
-        backgroundColor: 'transparent'
-    },
-    subtotalLabel: {
-        fontSize: 14,
-        color: '#5A3921',
-    },
-    subtotalAmount: {
-        fontSize: 16,
-        fontWeight: '600',
-        color: '#5A3921',
-    },
-    finalTotalSection: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'center',
+    changeRowModal: {
+        marginTop: 4,
         paddingTop: 8,
         borderTopWidth: 1,
         borderTopColor: '#E8D8C8',
-        backgroundColor: 'transparent'
+        marginBottom: 0,
     },
-    totalLabelModal: {
-        fontSize: 16,
-        fontWeight: 'bold',
-        color: '#5A3921',
-    },
-    itemsScrollView: {
-        maxHeight: 200,
-        minHeight: 100,
-    },
-    totalAmount: {
-        fontSize: 20,
-        fontWeight: 'bold',
-        color: '#874E3B',
-    },
-    itemsModal: {
-        width: '95%',
-        height: '85%',
-        backgroundColor: '#FFFEEA',
-        borderRadius: 16,
-        borderWidth: 2,
-        borderColor: '#854442',
-        overflow: 'hidden',
-    },
-    itemsList: {
-        flex: 1,
-        padding: 16,
-        maxHeight: '80%',
-        backgroundColor: 'transparent'
-    },
-    itemRowModal: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        paddingVertical: 16,
-        borderBottomWidth: 1,
-        borderBottomColor: '#E8D8C8',
-        minHeight: 60,
-        backgroundColor: 'transparent'
-    },
-    itemNameSection: {
-        flex: 1,
-        marginRight: 12,
-        backgroundColor: 'transparent'
-    },
-    itemNameModal: {
-        fontSize: 18,
-        fontWeight: '600',
-        color: '#854442',
-        marginBottom: 4,
-        flex: 1,
-    },
-    itemOrderInfo: {
-        fontSize: 11,
-        color: '#8B7355',
-        fontStyle: 'italic',
-        marginTop: 2,
-    },
-    itemDateInfo: {
-        fontSize: 10,
-        color: '#D4A574',
-        marginTop: 2,
-    },
-    itemPriceSection: {
-        alignItems: 'flex-end',
-        minWidth: 100,
-        backgroundColor: 'transparent'
-    },
-    itemQuantityModal: {
-        fontSize: 16,
-        color: '#854442',
-        marginBottom: 2,
-        fontWeight: '600',
-    },
-    itemPriceModal: {
+    changeValueModal: {
         fontSize: 18,
         fontWeight: 'bold',
-        color: '#854442',
-    },
-    itemUnitPrice: {
-        fontSize: 10,
-        color: '#8B7355',
-        marginTop: 2,
-    },
-    itemsFooter: {
-        padding: 20,
-        borderTopWidth: 2,
-        borderTopColor: '#854442',
-        backgroundColor: '#F5E6D3',
-    },
-    itemsTotal: {
-        fontSize: 20,
-        fontWeight: 'bold',
         color: '#874E3B',
-        textAlign: 'center',
     },
     itemsCount: {
-        fontSize: 14,
+        fontSize: 11,
         color: '#8B7355',
-        marginTop: 4,
+        marginTop: 2,
     },
-    itemsCountFooter: {
-        fontSize: 14,
-        color: '#8B7355',
-        textAlign: 'center',
-        marginTop: 4,
-    },
-    // Export Items Button Styles
     exportItemsButton: {
         width: 40,
         height: 40,
@@ -2209,14 +2061,84 @@ const styles = StyleSheet.create({
         justifyContent: 'center',
         alignItems: 'center',
         borderWidth: 1,
-        borderColor: '#16A34A',
+        borderColor: '#FFFEEA',
     },
     exportButtonDisabled: {
-        backgroundColor: '#C4A484',
-        borderColor: '#C4A484',
+        backgroundColor: '#9CA3AF',
     },
     closeButton: {
-        padding: 4,
-        backgroundColor: 'transparent'
+        width: 40,
+        height: 40,
+        borderRadius: 8,
+        justifyContent: 'center',
+        alignItems: 'center',
+    },
+    itemsList: {
+        flex: 1,
+        paddingHorizontal: 16,
+    },
+    itemRowModal: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        paddingVertical: 12,
+        borderBottomWidth: 1,
+        borderBottomColor: '#E8D8C8',
+        backgroundColor: 'transparent',
+    },
+    itemNameSection: {
+        flex: 1,
+        backgroundColor: 'transparent',
+    },
+    itemNameModal: {
+        fontSize: 14,
+        fontWeight: 'bold',
+        color: '#5A3921',
+    },
+    itemOrderInfo: {
+        fontSize: 10,
+        color: '#8B7355',
+        marginTop: 2,
+    },
+    itemDateInfo: {
+        fontSize: 9,
+        color: '#A08060',
+        marginTop: 1,
+        fontStyle: 'italic',
+    },
+    itemPriceSection: {
+        alignItems: 'flex-end',
+        backgroundColor: 'transparent',
+    },
+    itemQuantityModal: {
+        fontSize: 14,
+        fontWeight: 'bold',
+        color: '#874E3B',
+    },
+    itemPriceModal: {
+        fontSize: 14,
+        fontWeight: 'bold',
+        color: '#16A34A',
+    },
+    itemUnitPrice: {
+        fontSize: 9,
+        color: '#8B7355',
+    },
+    itemsFooter: {
+        padding: 16,
+        borderTopWidth: 2,
+        borderTopColor: '#854442',
+        backgroundColor: '#F5E6D3',
+        alignItems: 'center',
+    },
+    itemsTotal: {
+        fontSize: 16,
+        fontWeight: 'bold',
+        color: '#874E3B',
+        marginBottom: 4,
+    },
+    itemsCountFooter: {
+        fontSize: 11,
+        color: '#8B7355',
     },
 });

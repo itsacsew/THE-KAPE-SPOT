@@ -35,6 +35,7 @@ import {
 } from 'firebase/firestore';
 import { app } from '@/lib/firebase-config';
 import * as Sharing from 'expo-sharing';
+import ReactNativeBlobUtil from 'react-native-blob-util';
 import BleManager from 'react-native-ble-manager';
 
 interface ExpenseEntry {
@@ -91,6 +92,36 @@ interface PackageItem {
     firebaseId?: string;
 }
 
+interface OrderData {
+    orderId: string;
+    customerName: string;
+    items: any[];
+    subtotal: number;
+    total: number;
+    timestamp: string;
+    status: 'unpaid' | 'paid' | 'cancelled';
+    firebaseId?: string;
+    created_at?: string;
+    updated_at?: string;
+    order_type?: string;
+    notes?: string;
+    cups_used?: number;
+    paymentMethod?: 'cash' | 'e-wallet';
+    cashAmount?: number;
+    change?: number;
+    referenceNumber?: string;
+}
+
+interface GroupedLogItem {
+    name: string;
+    totalQuantity: number;
+    price: number;
+    totalSales: number;
+    dates: string[];
+}
+
+type PreviewType = 'food' | 'cups' | 'stocks' | 'log' | null;
+
 export default function OthersScreen() {
     const [isOnlineMode, setIsOnlineMode] = useState<boolean>(false);
     const [isBluetoothConnected, setIsBluetoothConnected] = useState<boolean>(false);
@@ -101,7 +132,6 @@ export default function OthersScreen() {
     const [expensesModalVisible, setExpensesModalVisible] = useState(false);
     const [allExpenses, setAllExpenses] = useState<ExpenseDocument[]>([]);
     const [loadingExpenses, setLoadingExpenses] = useState(false);
-    const [exportingExpenses, setExportingExpenses] = useState(false);
 
     // Expense Entry Modal
     const [modalVisible, setModalVisible] = useState(false);
@@ -110,11 +140,17 @@ export default function OthersScreen() {
 
     // Printing states
     const [isPrinting, setIsPrinting] = useState(false);
+    const [isExporting, setIsExporting] = useState(false);
 
-    // ✅ NEW: Preview Modal states (for Food Items preview)
+    // Preview Modal states
     const [previewModalVisible, setPreviewModalVisible] = useState(false);
     const [previewContent, setPreviewContent] = useState<string>('');
+    const [previewType, setPreviewType] = useState<PreviewType>(null);
     const [generatingPreview, setGeneratingPreview] = useState(false);
+
+    // Log/Order states
+    const [logOrders, setLogOrders] = useState<OrderData[]>([]);
+    const [loadingLog, setLoadingLog] = useState(false);
 
     const db = getFirestore(app);
 
@@ -163,6 +199,7 @@ export default function OthersScreen() {
     useFocusEffect(
         React.useCallback(() => {
             loadAllExpenses();
+            loadLogOrders();
             getConnectionMode();
         }, [])
     );
@@ -304,8 +341,261 @@ export default function OthersScreen() {
     };
 
     // ==========================================
-    // ✅ NEW: HELPER — Today's consumed map
-    // Same logic as items.tsx: only DONE/paid orders from TODAY
+    // LOG/ORDER FUNCTIONS
+    // ==========================================
+    const loadLogOrders = async () => {
+        setLoadingLog(true);
+        try {
+            const syncService = OfflineSyncService.getInstance();
+            const connectionMode = await getConnectionMode();
+            let allOrders: OrderData[] = [];
+
+            if (connectionMode === 'offline') {
+                const localOrders = await syncService.getPendingReceipts();
+                allOrders = localOrders || [];
+            } else {
+                const ordersCollection = collection(db, 'orders');
+                const ordersQuery = query(ordersCollection, orderBy('updated_at', 'desc'));
+                const snapshot = await getDocs(ordersQuery);
+                allOrders = snapshot.docs.map(doc => {
+                    const d = doc.data();
+                    return {
+                        orderId: d.orderId || doc.id,
+                        customerName: d.customerName || 'Unknown',
+                        items: d.items || [],
+                        subtotal: Number(d.subtotal) || 0,
+                        total: Number(d.total) || 0,
+                        timestamp: d.timestamp || d.created_at || new Date().toISOString(),
+                        status: d.status || 'unpaid',
+                        firebaseId: doc.id,
+                        created_at: d.created_at,
+                        updated_at: d.updated_at,
+                        order_type: d.order_type,
+                        notes: d.notes || '',
+                        cups_used: d.cups_used,
+                        paymentMethod: d.payment_method || d.paymentMethod,
+                        cashAmount: d.cash_amount || d.cashAmount,
+                        change: d.change_amount || d.change,
+                        referenceNumber: d.reference_number || d.referenceNumber
+                    };
+                });
+            }
+
+            allOrders.sort((a, b) => {
+                const tA = new Date(a.updated_at || a.timestamp || a.created_at || 0).getTime();
+                const tB = new Date(b.updated_at || b.timestamp || b.created_at || 0).getTime();
+                return tB - tA;
+            });
+
+            setLogOrders(allOrders);
+        } catch (error) {
+            console.error('❌ Error loading log orders:', error);
+            setLogOrders([]);
+        } finally {
+            setLoadingLog(false);
+        }
+    };
+
+    const deleteAllLogOrders = async () => {
+        Alert.alert(
+            'Delete All Orders',
+            'Are you sure you want to delete ALL orders from both Firebase and Local Storage? This action cannot be undone.',
+            [
+                { text: 'Cancel', style: 'cancel' },
+                {
+                    text: 'Delete All',
+                    style: 'destructive',
+                    onPress: async () => {
+                        try {
+                            const syncService = OfflineSyncService.getInstance();
+                            const connectionMode = await getConnectionMode();
+
+                            let firebaseDeletedCount = 0;
+                            let localDeletedCount = 0;
+
+                            if (connectionMode === 'online') {
+                                try {
+                                    const ordersCollection = collection(db, 'orders');
+                                    const snapshot = await getDocs(ordersCollection);
+                                    const deletePromises = snapshot.docs.map(async (document) => {
+                                        await deleteDoc(doc(db, 'orders', document.id));
+                                        firebaseDeletedCount++;
+                                    });
+                                    await Promise.all(deletePromises);
+                                } catch (fbErr) {
+                                    console.error('❌ Firebase delete error:', fbErr);
+                                }
+                            }
+
+                            try {
+                                const localOrders = await syncService.getPendingReceipts();
+                                localDeletedCount = localOrders.length;
+                                await syncService.setItem('pendingReceipts', JSON.stringify([]));
+                            } catch (localErr) {
+                                console.error('❌ Local delete error:', localErr);
+                            }
+
+                            Alert.alert(
+                                'Success',
+                                `Deleted ${firebaseDeletedCount} orders from Firebase and ${localDeletedCount} from Local Storage.`
+                            );
+
+                            setLogOrders([]);
+                        } catch (error) {
+                            console.error('❌ Error deleting orders:', error);
+                            Alert.alert('Error', 'Failed to delete orders.');
+                        }
+                    }
+                }
+            ]
+        );
+    };
+
+    // ==========================================
+    // GROUPED & SORTED items (DONE orders only)
+    // Merges duplicates + sorts alphabetically — same as log.tsx
+    // ==========================================
+    const buildGroupedLogItems = (): GroupedLogItem[] => {
+        const itemsMap = new Map<string, GroupedLogItem>();
+
+        logOrders.forEach(order => {
+            // Only DONE (paid) orders — same rule as log.tsx
+            if (order.status !== 'paid') return;
+
+            const orderDate = new Date(order.timestamp).toLocaleDateString();
+
+            (order.items || []).forEach((item: any) => {
+                if (!item || item.cancelled) return;
+
+                const rawName = (item.name || '').trim();
+                if (!rawName) return;
+
+                const key = rawName.toLowerCase();
+                const qty = Number(item.quantity) || 0;
+                const price = Number(item.price) || 0;
+                if (qty <= 0) return;
+
+                if (itemsMap.has(key)) {
+                    const existing = itemsMap.get(key)!;
+                    existing.totalQuantity += qty;
+                    existing.totalSales += price * qty;
+                    if (!existing.dates.includes(orderDate)) {
+                        existing.dates.push(orderDate);
+                    }
+                } else {
+                    itemsMap.set(key, {
+                        name: rawName,
+                        totalQuantity: qty,
+                        price: price,
+                        totalSales: price * qty,
+                        dates: [orderDate]
+                    });
+                }
+            });
+        });
+
+        // Sort alphabetically (same as log.tsx)
+        return Array.from(itemsMap.values()).sort((a, b) =>
+            a.name.localeCompare(b.name)
+        );
+    };
+
+    // ==========================================
+    // ✅ UPDATED: Build Log CSV — SAME format as Print/Preview (grouped + sorted)
+    // Format: ITEMS,QNTY,PRICE OF THE ITEM,TOTAL SALES,DATE ORDERED
+    // ==========================================
+    const buildLogCSV = (): string => {
+        const groupedItems = buildGroupedLogItems();
+
+        if (groupedItems.length === 0) {
+            return 'ITEMS,QNTY,PRICE OF THE ITEM,TOTAL SALES,DATE ORDERED\n(No DONE orders)\n';
+        }
+
+        let csv = 'ITEMS,QNTY,PRICE OF THE ITEM,TOTAL SALES,DATE ORDERED\n';
+
+        let grandTotalSales = 0;
+        let totalQuantity = 0;
+
+        groupedItems.forEach((item) => {
+            const cleanItemName = item.name
+                .replace(/,/g, ' ')
+                .replace(/"/g, "'")
+                .replace(/\n/g, ' ')
+                .replace(/\r/g, ' ')
+                .trim();
+
+            const datesString = item.dates.join(', ');
+
+            csv += `"${cleanItemName}","${item.totalQuantity}","₱${item.price.toFixed(2)}","₱${item.totalSales.toFixed(2)}","${datesString}"\n`;
+
+            grandTotalSales += item.totalSales;
+            totalQuantity += item.totalQuantity;
+        });
+
+        csv += '\n';
+        csv += '"SUMMARY","","","",""\n';
+        csv += `"Total Unique Items","${groupedItems.length}","","",""\n`;
+        csv += `"Total Quantity Sold","${totalQuantity}","","",""\n`;
+        csv += `"Grand Total Sales","","","","₱${grandTotalSales.toFixed(2)}"\n`;
+        csv += `"Export Date","${new Date().toLocaleDateString()}","","",""\n`;
+        csv += `"Generated By","KapeSpot POS","","",""\n`;
+
+        return csv;
+    };
+
+    // ==========================================
+    // Build Log Receipt (PRINT & PREVIEW)
+    // Grouped + sorted items — merges duplicates like SIOMAI 1 + SIOMAI 2 = SIOMAI 3
+    // ==========================================
+    const buildLogReceipt = (): string => {
+        const groupedItems = buildGroupedLogItems();
+
+        if (groupedItems.length === 0) {
+            return '\n\n    KAPESPOT ORDER LOG\n==============================\n   (No DONE orders)\n==============================\n\n\n';
+        }
+
+        const currentDate = new Date().toLocaleDateString();
+        const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+        let receipt = `\n\n    KAPESPOT ORDER LOG\n`;
+        receipt += `==============================\n`;
+        receipt += `Date: ${currentDate} ${currentTime}\n`;
+        receipt += `==============================\n\n`;
+        receipt += `ITEM          QTY  PRICE  TOTAL\n`;
+        receipt += `------------------------------\n`;
+
+        let grandTotalSales = 0;
+        let totalQuantity = 0;
+
+        groupedItems.forEach((item) => {
+            // Truncate long names to fit 58mm printer width
+            let itemName = item.name;
+            if (itemName.length > 14) {
+                itemName = itemName.substring(0, 11) + '...';
+            }
+
+            const qty = item.totalQuantity.toString().padStart(3, ' ');
+            const price = item.price.toFixed(2);
+            const total = item.totalSales.toFixed(2);
+
+            receipt += `${itemName.padEnd(15, ' ')}${qty}  ${price.padStart(5, ' ')} ${total.padStart(6, ' ')}\n`;
+
+            grandTotalSales += item.totalSales;
+            totalQuantity += item.totalQuantity;
+        });
+
+        receipt += `------------------------------\n`;
+        receipt += `Unique Items: ${groupedItems.length}\n`;
+        receipt += `Total Qty Sold: ${totalQuantity}\n`;
+        receipt += `GRAND TOTAL: ₱${grandTotalSales.toFixed(2)}\n`;
+        receipt += `==============================\n\n`;
+        receipt += `   END OF ORDER LOG\n\n\n`;
+
+        return receipt;
+    };
+
+    // ==========================================
+    // TODAY CONSUMED MAP
     // ==========================================
     const getTodayConsumedMap = async (): Promise<Record<string, number>> => {
         const consumedMap: Record<string, number> = {};
@@ -325,7 +615,6 @@ export default function OthersScreen() {
         };
 
         let allOrders: any[] = [];
-
         try {
             const syncService = OfflineSyncService.getInstance();
             const connectionMode = await getConnectionMode();
@@ -339,7 +628,6 @@ export default function OthersScreen() {
                 allOrders = localOrders || [];
             }
         } catch (err) {
-            console.log('⚠️ [PRINT] Failed to fetch orders for today-consumed calc:', err);
             try {
                 const syncService = OfflineSyncService.getInstance();
                 const localOrders = await syncService.getPendingReceipts();
@@ -375,12 +663,11 @@ export default function OthersScreen() {
     };
 
     // ==========================================
-    // ✅ NEW: Build Food Items receipt (today's consumed)
+    // BUILD FOOD ITEMS RECEIPT (today's consumption)
     // ==========================================
     const buildFoodItemsReceipt = async (): Promise<string> => {
         const syncService = OfflineSyncService.getInstance();
         let items: MenuItem[] = [];
-
         const connectionMode = await getConnectionMode();
 
         if (connectionMode === 'online') {
@@ -401,31 +688,25 @@ export default function OthersScreen() {
             items = localItems as MenuItem[];
         }
 
-        if (items.length === 0) {
-            return '';
-        }
+        if (items.length === 0) return '';
 
         const consumedMap = await getTodayConsumedMap();
-
         const currentDate = new Date().toLocaleDateString();
         const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-        let receiptContent = `\n\n      KAPESPOT INVENTORY\n`;
-        receiptContent += `==============================\n`;
-        receiptContent += `Date: ${currentDate} ${currentTime}\n`;
-        receiptContent += `(Present Day Only)\n`;
-        receiptContent += `==============================\n\n`;
-
-        receiptContent += `ITEM NAME         STOCKS  CONSUME\n`;
-        receiptContent += `------------------------------\n`;
+        let receipt = `\n\n      KAPESPOT INVENTORY\n`;
+        receipt += `==============================\n`;
+        receipt += `Date: ${currentDate} ${currentTime}\n`;
+        receipt += `(Present Day Only)\n`;
+        receipt += `==============================\n\n`;
+        receipt += `ITEM NAME         STOCKS  CONSUME\n`;
+        receipt += `------------------------------\n`;
 
         let printedCount = 0;
 
         items.forEach((item) => {
             const key = (item.name || '').trim().toLowerCase();
             const todayConsume = consumedMap[key] || 0;
-
-            // ✅ Skip items with no consumption today
             if (todayConsume <= 0) return;
 
             printedCount++;
@@ -438,33 +719,360 @@ export default function OthersScreen() {
             const stocks = item.stocks.toString().padStart(6, ' ');
             const consume = todayConsume.toString().padStart(7, ' ');
 
-            const line = `${itemName.padEnd(18, ' ')}${stocks} ${consume}\n`;
-            receiptContent += line;
+            receipt += `${itemName.padEnd(18, ' ')}${stocks} ${consume}\n`;
         });
 
         if (printedCount === 0) {
-            receiptContent += `   (No consumption today)\n`;
+            receipt += `   (No consumption today)\n`;
         }
 
-        receiptContent += `------------------------------\n`;
-        receiptContent += `Items Consumed Today: ${printedCount}\n`;
-        receiptContent += `==============================\n\n`;
-        receiptContent += `   END OF INVENTORY REPORT\n\n\n`;
+        receipt += `------------------------------\n`;
+        receipt += `Items with consumption: ${printedCount}\n`;
+        receipt += `==============================\n\n`;
+        receipt += `   END OF INVENTORY REPORT\n\n\n`;
 
-        return receiptContent;
+        return receipt;
+    };
+
+    // Build Food CSV (same format as print)
+    const buildFoodItemsCSV = async (): Promise<string> => {
+        const syncService = OfflineSyncService.getInstance();
+        let items: MenuItem[] = [];
+        const connectionMode = await getConnectionMode();
+
+        if (connectionMode === 'online') {
+            const itemsCollection = collection(db, 'items');
+            const snapshot = await getDocs(itemsCollection);
+            items = snapshot.docs.map(doc => ({
+                id: doc.id,
+                code: doc.data().code || '',
+                name: doc.data().name || '',
+                price: doc.data().price || 0,
+                category: doc.data().category || 'Uncategorized',
+                stocks: doc.data().stocks || 0,
+                sales: doc.data().sales || 0,
+                status: doc.data().status !== false
+            }));
+        } else {
+            const localItems = await syncService.getItems();
+            items = localItems as MenuItem[];
+        }
+
+        const consumedMap = await getTodayConsumedMap();
+        const currentDate = new Date().toLocaleDateString();
+        const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+        let csv = `KAPESPOT INVENTORY\n`;
+        csv += `==============================\n`;
+        csv += `Date: ${currentDate} ${currentTime}\n`;
+        csv += `==============================\n\n`;
+        csv += `ITEM NAME,STOCKS,CONSUME\n`;
+        csv += `------------------------------\n`;
+
+        let count = 0;
+        items.forEach((item) => {
+            const key = (item.name || '').trim().toLowerCase();
+            const todayConsume = consumedMap[key] || 0;
+            if (todayConsume <= 0) return;
+            count++;
+
+            const cleanName = (item.name || '').replace(/,/g, ' ').replace(/"/g, "'");
+            csv += `"${cleanName}","${item.stocks}","${todayConsume}"\n`;
+        });
+
+        csv += `------------------------------\n`;
+        csv += `Items with consumption,${count}\n`;
+        csv += `==============================\n\n`;
+        csv += `   END OF INVENTORY REPORT\n`;
+
+        return csv;
+    };
+
+    // ==========================================
+    // BUILD CUPS RECEIPT
+    // ==========================================
+    const buildCupsReceipt = async (): Promise<string> => {
+        const syncService = OfflineSyncService.getInstance();
+        let cups: CupItem[] = [];
+        const connectionMode = await getConnectionMode();
+
+        if (connectionMode === 'online') {
+            const cupsCollection = collection(db, 'cups');
+            const snapshot = await getDocs(cupsCollection);
+            cups = snapshot.docs.map(doc => ({
+                id: doc.id,
+                name: doc.data().name || '',
+                size: doc.data().size || '',
+                stocks: doc.data().stocks || 0,
+                status: doc.data().status !== false
+            }));
+        } else {
+            cups = await syncService.getCups();
+        }
+
+        if (cups.length === 0) return '';
+
+        const currentDate = new Date().toLocaleDateString();
+        const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+        let receipt = `\n\n       KAPESPOT CUPS\n`;
+        receipt += `==============================\n`;
+        receipt += `Date: ${currentDate} ${currentTime}\n`;
+        receipt += `==============================\n\n`;
+        receipt += `CUP NAME          SIZE    STOCKS\n`;
+        receipt += `------------------------------\n`;
+
+        cups.forEach((cup) => {
+            let cupName = cup.name.substring(0, 16);
+            if (cup.name.length > 16) cupName = cup.name.substring(0, 13) + '...';
+            const size = (cup.size || 'N/A').padEnd(7, ' ');
+            const stocks = cup.stocks.toString().padStart(6, ' ');
+            receipt += `${cupName.padEnd(18, ' ')}${size} ${stocks}\n`;
+        });
+
+        receipt += `------------------------------\n`;
+        receipt += `Total Cups: ${cups.length}\n`;
+        receipt += `==============================\n\n`;
+        receipt += `   END OF CUPS REPORT\n\n\n`;
+
+        return receipt;
+    };
+
+    // Build Cups CSV
+    const buildCupsCSV = async (): Promise<string> => {
+        const syncService = OfflineSyncService.getInstance();
+        let cups: CupItem[] = [];
+        const connectionMode = await getConnectionMode();
+
+        if (connectionMode === 'online') {
+            const cupsCollection = collection(db, 'cups');
+            const snapshot = await getDocs(cupsCollection);
+            cups = snapshot.docs.map(doc => ({
+                id: doc.id,
+                name: doc.data().name || '',
+                size: doc.data().size || '',
+                stocks: doc.data().stocks || 0,
+                status: doc.data().status !== false
+            }));
+        } else {
+            cups = await syncService.getCups();
+        }
+
+        const currentDate = new Date().toLocaleDateString();
+        const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+        let csv = `KAPESPOT CUPS\n`;
+        csv += `==============================\n`;
+        csv += `Date: ${currentDate} ${currentTime}\n`;
+        csv += `==============================\n\n`;
+        csv += `CUP NAME,SIZE,STOCKS\n`;
+        csv += `------------------------------\n`;
+
+        cups.forEach((cup) => {
+            const cleanName = (cup.name || '').replace(/,/g, ' ').replace(/"/g, "'");
+            csv += `"${cleanName}","${cup.size || 'N/A'}","${cup.stocks}"\n`;
+        });
+
+        csv += `------------------------------\n`;
+        csv += `Total Cups,${cups.length}\n`;
+        csv += `==============================\n\n`;
+        csv += `   END OF CUPS REPORT\n`;
+
+        return csv;
+    };
+
+    // ==========================================
+    // BUILD STOCKS RECEIPT
+    // ==========================================
+    const buildStocksReceipt = async (): Promise<string> => {
+        const syncService = OfflineSyncService.getInstance();
+        let packages: PackageItem[] = [];
+        const connectionMode = await getConnectionMode();
+
+        if (connectionMode === 'online') {
+            const packagesCollection = collection(db, 'packages');
+            const snapshot = await getDocs(packagesCollection);
+            packages = snapshot.docs.map(doc => ({
+                id: doc.id,
+                name: doc.data().name || '',
+                category: doc.data().category || 'Uncategorized',
+                stocks: doc.data().stocks || 0,
+                items: doc.data().items || []
+            }));
+        } else {
+            const localPackages = await syncService.getItem('packages');
+            if (localPackages) packages = JSON.parse(localPackages);
+        }
+
+        if (packages.length === 0) return '';
+
+        const currentDate = new Date().toLocaleDateString();
+        const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+        let receipt = `\n\n       KAPESPOT\n`;
+        receipt += `       STOCKS\n`;
+        receipt += `==============================\n`;
+        receipt += `Date: ${currentDate} ${currentTime}\n`;
+        receipt += `==============================\n\n`;
+
+        packages.forEach((pkg) => {
+            receipt += `NAME : ${pkg.name}\n`;
+            receipt += `CATEGORY : ${pkg.category}\n`;
+            receipt += `ITEM NAME : ${pkg.items?.map((i: any) => i.name).join(', ') || 'N/A'}\n`;
+            receipt += `STOCKS : ${pkg.stocks}\n`;
+            receipt += `------------------------------\n`;
+        });
+
+        receipt += `==============================\n`;
+        receipt += `Total Packages: ${packages.length}\n`;
+        receipt += `==============================\n\n`;
+        receipt += `   END OF STOCKS REPORT\n\n\n`;
+
+        return receipt;
+    };
+
+    // Build Stocks CSV
+    const buildStocksCSV = async (): Promise<string> => {
+        const syncService = OfflineSyncService.getInstance();
+        let packages: PackageItem[] = [];
+        const connectionMode = await getConnectionMode();
+
+        if (connectionMode === 'online') {
+            const packagesCollection = collection(db, 'packages');
+            const snapshot = await getDocs(packagesCollection);
+            packages = snapshot.docs.map(doc => ({
+                id: doc.id,
+                name: doc.data().name || '',
+                category: doc.data().category || 'Uncategorized',
+                stocks: doc.data().stocks || 0,
+                items: doc.data().items || []
+            }));
+        } else {
+            const localPackages = await syncService.getItem('packages');
+            if (localPackages) packages = JSON.parse(localPackages);
+        }
+
+        const currentDate = new Date().toLocaleDateString();
+        const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+        let csv = `KAPESPOT STOCKS\n`;
+        csv += `==============================\n`;
+        csv += `Date: ${currentDate} ${currentTime}\n`;
+        csv += `==============================\n\n`;
+        csv += `NAME,CATEGORY,ITEM NAME,STOCKS\n`;
+        csv += `------------------------------\n`;
+
+        packages.forEach((pkg) => {
+            const cleanName = (pkg.name || '').replace(/,/g, ' ').replace(/"/g, "'");
+            const cleanCat = (pkg.category || '').replace(/,/g, ' ').replace(/"/g, "'");
+            const itemNames = (pkg.items || []).map((i: any) => i.name).join(' | ').replace(/,/g, ' ');
+            csv += `"${cleanName}","${cleanCat}","${itemNames}","${pkg.stocks}"\n`;
+        });
+
+        csv += `------------------------------\n`;
+        csv += `Total Packages,${packages.length}\n`;
+        csv += `==============================\n\n`;
+        csv += `   END OF STOCKS REPORT\n`;
+
+        return csv;
+    };
+
+    // ==========================================
+    // EXPORT CSV HELPER (like log.tsx)
+    // ==========================================
+    const exportCSVFile = async (csvContent: string, fileName: string) => {
+        setIsExporting(true);
+        try {
+            if (Platform.OS === 'android') {
+                const androidVersion = parseInt(String(Platform.Version), 10);
+                if (androidVersion < 29) {
+                    const granted = await PermissionsAndroid.request(
+                        PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE
+                    );
+                    if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+                        Alert.alert('Permission Denied', 'Cannot save file without storage permission.');
+                        return;
+                    }
+                }
+            }
+
+            let filePath = '';
+            if (Platform.OS === 'android') {
+                const possiblePaths = [
+                    '/storage/Download',
+                    ReactNativeBlobUtil.fs.dirs.DownloadDir
+                ];
+                let workingPath = '';
+                for (const path of possiblePaths) {
+                    try {
+                        const exists = await ReactNativeBlobUtil.fs.exists(path);
+                        if (exists) {
+                            workingPath = path;
+                            break;
+                        }
+                    } catch {}
+                }
+                if (!workingPath) {
+                    workingPath = '/storage/Download';
+                    try { await ReactNativeBlobUtil.fs.mkdir(workingPath); } catch {}
+                }
+                filePath = `${workingPath}/${fileName}`;
+            } else {
+                filePath = `${ReactNativeBlobUtil.fs.dirs.DocumentDir}/${fileName}`;
+            }
+
+            await ReactNativeBlobUtil.fs.writeFile(filePath, csvContent, 'utf8');
+
+            const exists = await ReactNativeBlobUtil.fs.exists(filePath);
+            if (!exists) throw new Error('File save failed');
+
+            Alert.alert(
+                '✅ Export Successful!',
+                `📄 ${fileName}\n📂 storage/Download/`,
+                [
+                    {
+                        text: '💾 DOWNLOAD FILE',
+                        onPress: async () => {
+                            try {
+                                if (Platform.OS === 'android') {
+                                    await ReactNativeBlobUtil.android.addCompleteDownload({
+                                        title: fileName,
+                                        description: 'KapeSpot Report',
+                                        mime: 'text/csv',
+                                        path: filePath,
+                                        showNotification: true
+                                    });
+                                    Alert.alert('✅ Download Complete!', `File saved to:\n📂 ${filePath}`);
+                                } else {
+                                    await Sharing.shareAsync(filePath, {
+                                        mimeType: 'text/csv',
+                                        dialogTitle: 'Save CSV Report'
+                                    });
+                                }
+                            } catch (err: any) {
+                                Alert.alert('Download Failed', err?.message || 'Unable to download');
+                            }
+                        }
+                    },
+                    { text: 'OK' }
+                ]
+            );
+        } catch (err: any) {
+            console.error('Export error:', err);
+            Alert.alert('Export Failed', err?.message || 'Unknown error');
+        } finally {
+            setIsExporting(false);
+        }
     };
 
     // ==========================================
     // PRINTING FUNCTIONS
     // ==========================================
-    
-    // PRINT ALL EXPENSES
     const printAllExpenses = async () => {
         if (!isBluetoothConnected || !bluetoothConnection) {
             Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
             return;
         }
-
         if (allExpenses.length === 0) {
             Alert.alert('No Data', 'There are no expenses to print.');
             return;
@@ -482,10 +1090,12 @@ export default function OthersScreen() {
             receiptContent += `==============================\n\n`;
 
             allExpenses.forEach((expenseDoc, docIndex) => {
-                const batchDate = expenseDoc.createdAt ?
-                    new Date(expenseDoc.createdAt).toLocaleDateString() : 'Unknown Date';
-                const batchTime = expenseDoc.createdAt ?
-                    new Date(expenseDoc.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Unknown Time';
+                const batchDate = expenseDoc.createdAt
+                    ? new Date(expenseDoc.createdAt).toLocaleDateString()
+                    : 'Unknown Date';
+                const batchTime = expenseDoc.createdAt
+                    ? new Date(expenseDoc.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                    : 'Unknown Time';
 
                 receiptContent += `BATCH ${docIndex + 1}\n`;
                 receiptContent += `Date: ${batchDate} ${batchTime}\n`;
@@ -500,10 +1110,7 @@ export default function OthersScreen() {
 
                     let line = `${itemNumber} ${description}`;
                     const targetLength = 22;
-                    const currentLength = line.length;
-                    if (currentLength < targetLength) {
-                        line += ' '.repeat(targetLength - currentLength);
-                    }
+                    if (line.length < targetLength) line += ' '.repeat(targetLength - line.length);
                     line += `${cost}\n`;
 
                     receiptContent += line;
@@ -528,28 +1135,24 @@ export default function OthersScreen() {
             await sendToBluetoothPrinter(receiptContent);
         } catch (error) {
             console.error('❌ Error printing all expenses:', error);
-            Alert.alert('Print Error', 'Failed to print all expenses. Please check printer connection.');
+            Alert.alert('Print Error', 'Failed to print all expenses.');
         } finally {
             setIsPrinting(false);
         }
     };
 
-    // ✅ UPDATED: PRINT FOOD ITEMS (today's consumed only)
     const printFoodItems = async () => {
         if (!isBluetoothConnected || !bluetoothConnection) {
             Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
             return;
         }
-
         setIsPrinting(true);
         try {
             const receiptContent = await buildFoodItemsReceipt();
-
             if (!receiptContent) {
                 Alert.alert('No Data', 'There are no food items to print.');
                 return;
             }
-
             await sendToBluetoothPrinter(receiptContent);
         } catch (error) {
             console.error('❌ Error printing food items:', error);
@@ -559,18 +1162,89 @@ export default function OthersScreen() {
         }
     };
 
-    // ✅ NEW: OPEN FOOD ITEMS PREVIEW
-    const openFoodItemsPreview = async () => {
+    const printCups = async () => {
+        if (!isBluetoothConnected || !bluetoothConnection) {
+            Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
+            return;
+        }
+        setIsPrinting(true);
+        try {
+            const receiptContent = await buildCupsReceipt();
+            if (!receiptContent) {
+                Alert.alert('No Data', 'There are no cups to print.');
+                return;
+            }
+            await sendToBluetoothPrinter(receiptContent);
+        } catch (error) {
+            console.error('❌ Error printing cups:', error);
+            Alert.alert('Print Error', 'Failed to print cups.');
+        } finally {
+            setIsPrinting(false);
+        }
+    };
+
+    const printStocks = async () => {
+        if (!isBluetoothConnected || !bluetoothConnection) {
+            Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
+            return;
+        }
+        setIsPrinting(true);
+        try {
+            const receiptContent = await buildStocksReceipt();
+            if (!receiptContent) {
+                Alert.alert('No Data', 'There are no stocks to print.');
+                return;
+            }
+            await sendToBluetoothPrinter(receiptContent);
+        } catch (error) {
+            console.error('❌ Error printing stocks:', error);
+            Alert.alert('Print Error', 'Failed to print stocks.');
+        } finally {
+            setIsPrinting(false);
+        }
+    };
+
+    const printLog = async () => {
+        if (!isBluetoothConnected || !bluetoothConnection) {
+            Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
+            return;
+        }
+        if (logOrders.length === 0) {
+            Alert.alert('No Data', 'There are no orders to print.');
+            return;
+        }
+        setIsPrinting(true);
+        try {
+            const receiptContent = buildLogReceipt();
+            await sendToBluetoothPrinter(receiptContent);
+        } catch (error) {
+            console.error('❌ Error printing log:', error);
+            Alert.alert('Print Error', 'Failed to print log.');
+        } finally {
+            setIsPrinting(false);
+        }
+    };
+
+    // ==========================================
+    // PREVIEW FUNCTIONS
+    // ==========================================
+    const openPreview = async (type: PreviewType) => {
+        if (!type) return;
         setGeneratingPreview(true);
         try {
-            const receiptContent = await buildFoodItemsReceipt();
+            let content = '';
+            if (type === 'food') content = await buildFoodItemsReceipt();
+            else if (type === 'cups') content = await buildCupsReceipt();
+            else if (type === 'stocks') content = await buildStocksReceipt();
+            else if (type === 'log') content = buildLogReceipt();
 
-            if (!receiptContent) {
-                Alert.alert('No Data', 'There are no food items to preview.');
+            if (!content) {
+                Alert.alert('No Data', 'There is no data to preview.');
                 return;
             }
 
-            setPreviewContent(receiptContent);
+            setPreviewContent(content);
+            setPreviewType(type);
             setPreviewModalVisible(true);
         } catch (error) {
             console.error('❌ Preview error:', error);
@@ -583,187 +1257,76 @@ export default function OthersScreen() {
     const closePreviewModal = () => {
         setPreviewModalVisible(false);
         setPreviewContent('');
+        setPreviewType(null);
     };
 
-    // ✅ NEW: PRINT FROM PREVIEW
     const printFromPreview = async () => {
         if (!isBluetoothConnected || !bluetoothConnection) {
             Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
             return;
         }
-
         setIsPrinting(true);
         try {
             await sendToBluetoothPrinter(previewContent);
             closePreviewModal();
         } catch (error) {
             console.error('Print Error:', error);
-            Alert.alert('Print Error', 'Failed to print. Please check printer connection.');
+            Alert.alert('Print Error', 'Failed to print.');
         } finally {
             setIsPrinting(false);
         }
     };
 
-    // PRINT CUPS
-    const printCups = async () => {
-        if (!isBluetoothConnected || !bluetoothConnection) {
-            Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
+    // ==========================================
+    // EXPORT TRIGGERS
+    // ==========================================
+    const exportFoodItems = async () => {
+        const csv = await buildFoodItemsCSV();
+        const ts = new Date().toISOString().split('T')[0];
+        await exportCSVFile(csv, `KapeSpot_FoodItems_${ts}.csv`);
+    };
+
+    const exportCups = async () => {
+        const csv = await buildCupsCSV();
+        const ts = new Date().toISOString().split('T')[0];
+        await exportCSVFile(csv, `KapeSpot_Cups_${ts}.csv`);
+    };
+
+    const exportStocks = async () => {
+        const csv = await buildStocksCSV();
+        const ts = new Date().toISOString().split('T')[0];
+        await exportCSVFile(csv, `KapeSpot_Stocks_${ts}.csv`);
+    };
+
+    // ✅ Log export — now uses grouped CSV (same format as Print/Preview)
+    const exportLog = async () => {
+        if (logOrders.length === 0) {
+            Alert.alert('No Data', 'There are no orders to export.');
             return;
         }
-
-        setIsPrinting(true);
-        try {
-            const syncService = OfflineSyncService.getInstance();
-            let cups: CupItem[] = [];
-
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'online') {
-                const cupsCollection = collection(db, 'cups');
-                const cupsSnapshot = await getDocs(cupsCollection);
-                cups = cupsSnapshot.docs.map(doc => ({
-                    id: doc.id,
-                    name: doc.data().name || '',
-                    size: doc.data().size || '',
-                    stocks: doc.data().stocks || 0,
-                    status: doc.data().status !== false
-                }));
-            } else {
-                cups = await syncService.getCups();
-            }
-
-            if (cups.length === 0) {
-                Alert.alert('No Data', 'There are no cups to print.');
-                return;
-            }
-
-            const currentDate = new Date().toLocaleDateString();
-            const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-            let receiptContent = `\n\n       KAPESPOT CUPS\n`;
-            receiptContent += `==============================\n`;
-            receiptContent += `Date: ${currentDate} ${currentTime}\n`;
-            receiptContent += `==============================\n\n`;
-
-            receiptContent += `CUP NAME          SIZE    STOCKS\n`;
-            receiptContent += `------------------------------\n`;
-
-            cups.forEach((cup) => {
-                let cupName = cup.name.substring(0, 16);
-                if (cup.name.length > 16) {
-                    cupName = cup.name.substring(0, 13) + '...';
-                }
-
-                const size = (cup.size || 'N/A').padEnd(7, ' ');
-                const stocks = cup.stocks.toString().padStart(6, ' ');
-
-                let line = `${cupName.padEnd(18, ' ')}${size} ${stocks}\n`;
-                receiptContent += line;
-            });
-
-            receiptContent += `------------------------------\n`;
-            receiptContent += `Total Cups: ${cups.length}\n`;
-            receiptContent += `==============================\n\n`;
-            receiptContent += `   END OF CUPS REPORT\n\n\n`;
-
-            await sendToBluetoothPrinter(receiptContent);
-        } catch (error) {
-            console.error('❌ Error printing cups:', error);
-            Alert.alert('Print Error', 'Failed to print cups.');
-        } finally {
-            setIsPrinting(false);
-        }
+        const csv = buildLogCSV();
+        const ts = new Date().toISOString().split('T')[0];
+        await exportCSVFile(csv, `KapeSpot_Items_Report_${ts}.csv`);
     };
 
-    // PRINT STOCKS (FROM PACKAGE-INVENTORY)
-    const printStocks = async () => {
-        if (!isBluetoothConnected || !bluetoothConnection) {
-            Alert.alert('Bluetooth Not Connected', 'Please connect to a Bluetooth printer first in Settings.');
-            return;
-        }
-
-        setIsPrinting(true);
-        try {
-            const syncService = OfflineSyncService.getInstance();
-            let packages: PackageItem[] = [];
-
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'online') {
-                const packagesCollection = collection(db, 'packages');
-                const packagesSnapshot = await getDocs(packagesCollection);
-                packages = packagesSnapshot.docs.map(doc => ({
-                    id: doc.id,
-                    name: doc.data().name || '',
-                    category: doc.data().category || 'Uncategorized',
-                    stocks: doc.data().stocks || 0,
-                    items: doc.data().items || []
-                }));
-            } else {
-                const localPackages = await syncService.getItem('packages');
-                if (localPackages) {
-                    packages = JSON.parse(localPackages);
-                }
-            }
-
-            if (packages.length === 0) {
-                Alert.alert('No Data', 'There are no stocks/packages to print.');
-                return;
-            }
-
-            const currentDate = new Date().toLocaleDateString();
-            const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-            let receiptContent = `\n\n       KAPESPOT\n`;
-            receiptContent += `       STOCKS\n`;
-            receiptContent += `==============================\n`;
-            receiptContent += `Date: ${currentDate} ${currentTime}\n`;
-            receiptContent += `==============================\n\n`;
-
-            packages.forEach((pkg, index) => {
-                receiptContent += `NAME : ${pkg.name}\n`;
-                receiptContent += `CATEGORY : ${pkg.category}\n`;
-                receiptContent += `ITEM NAME : ${pkg.items?.map(i => i.name).join(', ') || 'N/A'}\n`;
-                receiptContent += `STOCKS : ${pkg.stocks}\n`;
-                receiptContent += `------------------------------\n`;
-            });
-
-            receiptContent += `==============================\n`;
-            receiptContent += `Total Packages: ${packages.length}\n`;
-            receiptContent += `==============================\n\n`;
-            receiptContent += `   END OF STOCKS REPORT\n\n\n`;
-
-            await sendToBluetoothPrinter(receiptContent);
-        } catch (error) {
-            console.error('❌ Error printing stocks:', error);
-            Alert.alert('Print Error', 'Failed to print stocks.');
-        } finally {
-            setIsPrinting(false);
-        }
-    };
-
+    // ==========================================
     // SHARED PRINT FUNCTION
+    // ==========================================
     const sendToBluetoothPrinter = async (data: string) => {
         try {
             if (!isBluetoothConnected || !bluetoothConnection) {
-                throw new Error('Bluetooth is not connected. Please connect to printer first.');
+                throw new Error('Bluetooth is not connected.');
             }
 
             const syncService = OfflineSyncService.getInstance();
             const bluetoothService = await syncService.getItem('bluetoothService');
 
-            if (!bluetoothService) {
-                throw new Error('Bluetooth service not found');
-            }
+            if (!bluetoothService) throw new Error('Bluetooth service not found');
 
-            const serviceData = JSON.parse(bluetoothService);
-            const { peripheralId, serviceId, transfer } = serviceData;
+            const { peripheralId, serviceId, transfer } = JSON.parse(bluetoothService);
 
-            try {
-                await BleManager.checkState();
-            } catch {
-                await BleManager.start({ showAlert: false });
-            }
+            try { await BleManager.checkState(); }
+            catch { await BleManager.start({ showAlert: false }); }
 
             const initializePrinter = [0x1B, 0x40];
             const leftAlign = [0x1B, 0x61, 0x00];
@@ -771,16 +1334,10 @@ export default function OthersScreen() {
             const paperCut = [0x1D, 0x56, 0x41, 0x10];
 
             const textBytes = Array.from(new TextEncoder().encode(data));
-
             const CHUNK_SIZE = 100;
             const chunks: number[][] = [];
 
-            const firstChunk = [
-                ...initializePrinter,
-                ...leftAlign,
-                ...textBytes.slice(0, CHUNK_SIZE)
-            ];
-            chunks.push(firstChunk);
+            chunks.push([...initializePrinter, ...leftAlign, ...textBytes.slice(0, CHUNK_SIZE)]);
 
             for (let i = CHUNK_SIZE; i < textBytes.length; i += CHUNK_SIZE) {
                 chunks.push(textBytes.slice(i, i + CHUNK_SIZE));
@@ -790,30 +1347,15 @@ export default function OthersScreen() {
             lastChunk.push(...lineFeed, ...lineFeed, ...paperCut);
 
             for (let i = 0; i < chunks.length; i++) {
-                const chunk = chunks[i];
-                await BleManager.write(
-                    peripheralId,
-                    serviceId,
-                    transfer,
-                    chunk,
-                    chunk.length
-                );
-
-                if (i < chunks.length - 1) {
-                    await new Promise(resolve => setTimeout(resolve, 100));
-                }
+                await BleManager.write(peripheralId, serviceId, transfer, chunks[i], chunks[i].length);
+                if (i < chunks.length - 1) await new Promise(r => setTimeout(r, 100));
             }
 
             Alert.alert('Print Success', 'Report printed successfully!');
-
         } catch (error) {
-            let errorMessage = 'Print failed. ';
-            if (error instanceof Error) {
-                errorMessage += error.message;
-            } else {
-                errorMessage += 'Unknown error occurred.';
-            }
-            throw new Error(errorMessage);
+            let msg = 'Print failed. ';
+            if (error instanceof Error) msg += error.message;
+            throw new Error(msg);
         }
     };
 
@@ -833,10 +1375,7 @@ export default function OthersScreen() {
                                 <ThemedView style={styles.headerTop}>
                                     <ThemedText style={styles.mainTitle}>Others</ThemedText>
                                     <ThemedView style={styles.headerButtons}>
-                                        <TouchableOpacity
-                                            style={styles.reloadButton}
-                                            onPress={loadAllExpenses}
-                                        >
+                                        <TouchableOpacity style={styles.reloadButton} onPress={loadAllExpenses}>
                                             <Feather name="refresh-cw" size={18} color="#874E3B" />
                                         </TouchableOpacity>
                                     </ThemedView>
@@ -860,7 +1399,7 @@ export default function OthersScreen() {
                             </ThemedView>
                         </ThemedView>
 
-                        {/* SALES & EXPENSES SECTION */}
+                        {/* SALES & EXPENSES */}
                         <ThemedView style={styles.sectionCard}>
                             <ThemedView style={styles.sectionHeader}>
                                 <ThemedView style={styles.sectionIconContainer}>
@@ -870,16 +1409,11 @@ export default function OthersScreen() {
                             </ThemedView>
 
                             <ThemedView style={styles.buttonRow}>
-                                {/* All Expenses Button */}
-                                <TouchableOpacity
-                                    style={styles.actionButton}
-                                    onPress={openExpensesModal}
-                                >
+                                <TouchableOpacity style={styles.actionButton} onPress={openExpensesModal}>
                                     <Feather name="list" size={20} color="#FFFEEA" />
                                     <ThemedText style={styles.actionButtonText}>All Expenses</ThemedText>
                                 </TouchableOpacity>
 
-                                {/* Print Expenses Button */}
                                 <TouchableOpacity
                                     style={[
                                         styles.actionButton,
@@ -897,17 +1431,13 @@ export default function OthersScreen() {
                                 </TouchableOpacity>
                             </ThemedView>
 
-                            {/* Add Expense Button */}
-                            <TouchableOpacity
-                                style={[styles.actionButton, styles.addExpenseButton]}
-                                onPress={openExpenseModal}
-                            >
+                            <TouchableOpacity style={[styles.actionButton, styles.addExpenseButton]} onPress={openExpenseModal}>
                                 <Feather name="plus" size={20} color="#FFFEEA" />
                                 <ThemedText style={styles.actionButtonText}>Add New Expense</ThemedText>
                             </TouchableOpacity>
                         </ThemedView>
 
-                        {/* ✅ UPDATED: FOOD ITEMS SECTION with Preview + Print side by side */}
+                        {/* FOOD ITEMS */}
                         <ThemedView style={styles.sectionCard}>
                             <ThemedView style={styles.sectionHeader}>
                                 <ThemedView style={styles.sectionIconContainer}>
@@ -917,14 +1447,13 @@ export default function OthersScreen() {
                             </ThemedView>
 
                             <ThemedView style={styles.buttonRow}>
-                                {/* ✅ NEW: Preview Button */}
                                 <TouchableOpacity
                                     style={[
                                         styles.actionButton,
                                         styles.previewButton,
                                         generatingPreview && styles.actionButtonDisabled
                                     ]}
-                                    onPress={openFoodItemsPreview}
+                                    onPress={() => openPreview('food')}
                                     disabled={generatingPreview}
                                 >
                                     {generatingPreview ? (
@@ -935,7 +1464,6 @@ export default function OthersScreen() {
                                     <ThemedText style={styles.previewButtonText}>Preview</ThemedText>
                                 </TouchableOpacity>
 
-                                {/* Print Food Items Button (today's consumed only) */}
                                 <TouchableOpacity
                                     style={[
                                         styles.actionButton,
@@ -952,9 +1480,22 @@ export default function OthersScreen() {
                                     <ThemedText style={styles.actionButtonText}>Print Food Items</ThemedText>
                                 </TouchableOpacity>
                             </ThemedView>
+
+                            <TouchableOpacity
+                                style={[styles.actionButton, styles.exportButton, isExporting && styles.actionButtonDisabled]}
+                                onPress={exportFoodItems}
+                                disabled={isExporting}
+                            >
+                                {isExporting ? (
+                                    <ActivityIndicator size="small" color="#FFFEEA" />
+                                ) : (
+                                    <Feather name="download" size={20} color="#FFFEEA" />
+                                )}
+                                <ThemedText style={styles.actionButtonText}>Export CSV</ThemedText>
+                            </TouchableOpacity>
                         </ThemedView>
 
-                        {/* CUPS SECTION */}
+                        {/* CUPS */}
                         <ThemedView style={styles.sectionCard}>
                             <ThemedView style={styles.sectionHeader}>
                                 <ThemedView style={styles.sectionIconContainer}>
@@ -964,6 +1505,23 @@ export default function OthersScreen() {
                             </ThemedView>
 
                             <ThemedView style={styles.buttonRow}>
+                                <TouchableOpacity
+                                    style={[
+                                        styles.actionButton,
+                                        styles.previewButton,
+                                        generatingPreview && styles.actionButtonDisabled
+                                    ]}
+                                    onPress={() => openPreview('cups')}
+                                    disabled={generatingPreview}
+                                >
+                                    {generatingPreview ? (
+                                        <ActivityIndicator size="small" color="#874E3B" />
+                                    ) : (
+                                        <Feather name="eye" size={20} color="#874E3B" />
+                                    )}
+                                    <ThemedText style={styles.previewButtonText}>Preview</ThemedText>
+                                </TouchableOpacity>
+
                                 <TouchableOpacity
                                     style={[
                                         styles.actionButton,
@@ -980,9 +1538,22 @@ export default function OthersScreen() {
                                     <ThemedText style={styles.actionButtonText}>Print Cups</ThemedText>
                                 </TouchableOpacity>
                             </ThemedView>
+
+                            <TouchableOpacity
+                                style={[styles.actionButton, styles.exportButton, isExporting && styles.actionButtonDisabled]}
+                                onPress={exportCups}
+                                disabled={isExporting}
+                            >
+                                {isExporting ? (
+                                    <ActivityIndicator size="small" color="#FFFEEA" />
+                                ) : (
+                                    <Feather name="download" size={20} color="#FFFEEA" />
+                                )}
+                                <ThemedText style={styles.actionButtonText}>Export CSV</ThemedText>
+                            </TouchableOpacity>
                         </ThemedView>
 
-                        {/* STOCKS / PACKAGES SECTION */}
+                        {/* STOCKS / PACKAGES */}
                         <ThemedView style={styles.sectionCard}>
                             <ThemedView style={styles.sectionHeader}>
                                 <ThemedView style={styles.sectionIconContainer}>
@@ -992,6 +1563,23 @@ export default function OthersScreen() {
                             </ThemedView>
 
                             <ThemedView style={styles.buttonRow}>
+                                <TouchableOpacity
+                                    style={[
+                                        styles.actionButton,
+                                        styles.previewButton,
+                                        generatingPreview && styles.actionButtonDisabled
+                                    ]}
+                                    onPress={() => openPreview('stocks')}
+                                    disabled={generatingPreview}
+                                >
+                                    {generatingPreview ? (
+                                        <ActivityIndicator size="small" color="#874E3B" />
+                                    ) : (
+                                        <Feather name="eye" size={20} color="#874E3B" />
+                                    )}
+                                    <ThemedText style={styles.previewButtonText}>Preview</ThemedText>
+                                </TouchableOpacity>
+
                                 <TouchableOpacity
                                     style={[
                                         styles.actionButton,
@@ -1008,12 +1596,104 @@ export default function OthersScreen() {
                                     <ThemedText style={styles.actionButtonText}>Print Stocks</ThemedText>
                                 </TouchableOpacity>
                             </ThemedView>
+
+                            <TouchableOpacity
+                                style={[styles.actionButton, styles.exportButton, isExporting && styles.actionButtonDisabled]}
+                                onPress={exportStocks}
+                                disabled={isExporting}
+                            >
+                                {isExporting ? (
+                                    <ActivityIndicator size="small" color="#FFFEEA" />
+                                ) : (
+                                    <Feather name="download" size={20} color="#FFFEEA" />
+                                )}
+                                <ThemedText style={styles.actionButtonText}>Export CSV</ThemedText>
+                            </TouchableOpacity>
+                        </ThemedView>
+
+                        {/* LOG / ORDER HISTORY */}
+                        <ThemedView style={styles.sectionCard}>
+                            <ThemedView style={styles.sectionHeader}>
+                                <ThemedView style={styles.sectionIconContainer}>
+                                    <Feather name="archive" size={20} color="#854442" />
+                                </ThemedView>
+                                <ThemedText style={styles.sectionTitle}>Order Log</ThemedText>
+                                <TouchableOpacity
+                                    style={styles.logRefreshButton}
+                                    onPress={loadLogOrders}
+                                    disabled={loadingLog}
+                                >
+                                    {loadingLog ? (
+                                        <ActivityIndicator size="small" color="#874E3B" />
+                                    ) : (
+                                        <Feather name="refresh-cw" size={16} color="#874E3B" />
+                                    )}
+                                </TouchableOpacity>
+                            </ThemedView>
+
+                            <ThemedView style={styles.buttonRow}>
+                                <TouchableOpacity
+                                    style={[
+                                        styles.actionButton,
+                                        styles.previewButton,
+                                        generatingPreview && styles.actionButtonDisabled
+                                    ]}
+                                    onPress={() => openPreview('log')}
+                                    disabled={generatingPreview || logOrders.length === 0}
+                                >
+                                    {generatingPreview ? (
+                                        <ActivityIndicator size="small" color="#874E3B" />
+                                    ) : (
+                                        <Feather name="eye" size={20} color="#874E3B" />
+                                    )}
+                                    <ThemedText style={styles.previewButtonText}>Preview</ThemedText>
+                                </TouchableOpacity>
+
+                                <TouchableOpacity
+                                    style={[
+                                        styles.actionButton,
+                                        (!isBluetoothConnected || isPrinting || logOrders.length === 0) && styles.actionButtonDisabled
+                                    ]}
+                                    onPress={printLog}
+                                    disabled={!isBluetoothConnected || isPrinting || logOrders.length === 0}
+                                >
+                                    {isPrinting ? (
+                                        <ActivityIndicator size="small" color="#FFFEEA" />
+                                    ) : (
+                                        <Feather name="printer" size={20} color="#FFFEEA" />
+                                    )}
+                                    <ThemedText style={styles.actionButtonText}>Print Log</ThemedText>
+                                </TouchableOpacity>
+                            </ThemedView>
+
+                            <ThemedView style={styles.buttonRow}>
+                                <TouchableOpacity
+                                    style={[styles.actionButton, styles.exportButton, isExporting && styles.actionButtonDisabled]}
+                                    onPress={exportLog}
+                                    disabled={isExporting || logOrders.length === 0}
+                                >
+                                    {isExporting ? (
+                                        <ActivityIndicator size="small" color="#FFFEEA" />
+                                    ) : (
+                                        <Feather name="download" size={20} color="#FFFEEA" />
+                                    )}
+                                    <ThemedText style={styles.actionButtonText}>Export CSV</ThemedText>
+                                </TouchableOpacity>
+
+                                <TouchableOpacity
+                                    style={[styles.actionButton, styles.deleteButton]}
+                                    onPress={deleteAllLogOrders}
+                                >
+                                    <Feather name="trash-2" size={20} color="#FFFEEA" />
+                                    <ThemedText style={styles.actionButtonText}>Delete All</ThemedText>
+                                </TouchableOpacity>
+                            </ThemedView>
                         </ThemedView>
                     </ThemedView>
                 </ScrollView>
             </ImageBackground>
 
-            {/* ✅ NEW: FOOD ITEMS PREVIEW MODAL */}
+            {/* PREVIEW MODAL */}
             <Modal
                 visible={previewModalVisible}
                 animationType="slide"
@@ -1023,37 +1703,27 @@ export default function OthersScreen() {
                 <ThemedView style={styles.previewModalOverlay}>
                     <ThemedView style={styles.previewModalContainer}>
                         <ThemedView style={styles.previewModalHeader}>
-                            <ThemedView>
+                            <ThemedView style={{ flex: 1 }}>
                                 <ThemedText style={styles.previewModalTitle}>Print Preview</ThemedText>
                                 <ThemedText style={styles.previewModalSubtitle}>
-                                    Food Items — Present Day Consumption Only
+                                    {previewType === 'food' && 'Food Items — Present Day Consumption'}
+                                    {previewType === 'cups' && 'Cups — Full Inventory'}
+                                    {previewType === 'stocks' && 'Stocks / Packages'}
+                                    {previewType === 'log' && 'Order Log — Grouped Items'}
                                 </ThemedText>
                             </ThemedView>
-                            <TouchableOpacity
-                                style={styles.previewCloseButton}
-                                onPress={closePreviewModal}
-                            >
+                            <TouchableOpacity style={styles.previewCloseButton} onPress={closePreviewModal}>
                                 <Feather name="x" size={20} color="#874E3B" />
                             </TouchableOpacity>
                         </ThemedView>
 
-                        <ScrollView
-                            style={styles.previewScrollView}
-                            showsVerticalScrollIndicator={true}
-                        >
-                            <ThemedText style={styles.previewText}>
-                                {previewContent}
-                            </ThemedText>
+                        <ScrollView style={styles.previewScrollView} showsVerticalScrollIndicator={true}>
+                            <ThemedText style={styles.previewText}>{previewContent}</ThemedText>
                         </ScrollView>
 
                         <ThemedView style={styles.previewModalActions}>
-                            <TouchableOpacity
-                                style={styles.previewCancelButton}
-                                onPress={closePreviewModal}
-                            >
-                                <ThemedText style={styles.previewCancelButtonText}>
-                                    Close
-                                </ThemedText>
+                            <TouchableOpacity style={styles.previewCancelButton} onPress={closePreviewModal}>
+                                <ThemedText style={styles.previewCancelButtonText}>Close</ThemedText>
                             </TouchableOpacity>
 
                             <TouchableOpacity
@@ -1068,15 +1738,8 @@ export default function OthersScreen() {
                                     <ActivityIndicator size="small" color="#FFFEEA" />
                                 ) : (
                                     <>
-                                        <Feather
-                                            name="printer"
-                                            size={16}
-                                            color="#FFFEEA"
-                                            style={{ marginRight: 6 }}
-                                        />
-                                        <ThemedText style={styles.previewPrintButtonText}>
-                                            Print Now
-                                        </ThemedText>
+                                        <Feather name="printer" size={16} color="#FFFEEA" style={{ marginRight: 6 }} />
+                                        <ThemedText style={styles.previewPrintButtonText}>Print Now</ThemedText>
                                     </>
                                 )}
                             </TouchableOpacity>
@@ -1096,10 +1759,7 @@ export default function OthersScreen() {
                     style={styles.modalOverlay}
                     behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
                 >
-                    <ScrollView
-                        contentContainerStyle={styles.modalScrollContainer}
-                        showsVerticalScrollIndicator={false}
-                    >
+                    <ScrollView contentContainerStyle={styles.modalScrollContainer} showsVerticalScrollIndicator={false}>
                         <ThemedView style={styles.modalContent}>
                             <ThemedView style={styles.modalHeader}>
                                 <ThemedView style={styles.modalHeaderLeft}>
@@ -1146,21 +1806,15 @@ export default function OthersScreen() {
                                         </ThemedText>
                                     </ThemedView>
 
-                                    <ScrollView
-                                        style={styles.expensesListContainer}
-                                        showsVerticalScrollIndicator={false}
-                                    >
+                                    <ScrollView style={styles.expensesListContainer} showsVerticalScrollIndicator={false}>
                                         {allExpenses.map((expenseDoc, docIndex) => (
                                             <ThemedView key={expenseDoc.id || docIndex} style={styles.expenseDocument}>
                                                 <ThemedView style={styles.expenseDocHeader}>
                                                     <ThemedText style={styles.expenseDocDate}>
-                                                        {expenseDoc.createdAt ?
-                                                            new Date(expenseDoc.createdAt).toLocaleDateString() + ' ' +
-                                                            new Date(expenseDoc.createdAt).toLocaleTimeString([], {
-                                                                hour: '2-digit', minute: '2-digit'
-                                                            })
-                                                            : 'Unknown Date'
-                                                        }
+                                                        {expenseDoc.createdAt
+                                                            ? new Date(expenseDoc.createdAt).toLocaleDateString() + ' ' +
+                                                              new Date(expenseDoc.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                                                            : 'Unknown Date'}
                                                     </ThemedText>
                                                     <ThemedText style={styles.expenseDocTotal}>
                                                         ₱{expenseDoc.total.toFixed(2)}
@@ -1170,14 +1824,10 @@ export default function OthersScreen() {
                                                 {expenseDoc.expenses.map((expense, expenseIndex) => (
                                                     <ThemedView key={expenseIndex} style={styles.expenseItem}>
                                                         <ThemedView style={styles.expenseDescription}>
-                                                            <ThemedText style={styles.expenseText}>
-                                                                {expense.description}
-                                                            </ThemedText>
+                                                            <ThemedText style={styles.expenseText}>{expense.description}</ThemedText>
                                                         </ThemedView>
                                                         <ThemedView style={styles.expenseCost}>
-                                                            <ThemedText style={styles.expenseText}>
-                                                                ₱{expense.cost.toFixed(2)}
-                                                            </ThemedText>
+                                                            <ThemedText style={styles.expenseText}>₱{expense.cost.toFixed(2)}</ThemedText>
                                                         </ThemedView>
                                                     </ThemedView>
                                                 ))}
@@ -1211,10 +1861,7 @@ export default function OthersScreen() {
                     style={styles.modalOverlay}
                     behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
                 >
-                    <ScrollView
-                        contentContainerStyle={styles.modalScrollContainer}
-                        showsVerticalScrollIndicator={false}
-                    >
+                    <ScrollView contentContainerStyle={styles.modalScrollContainer} showsVerticalScrollIndicator={false}>
                         <ThemedView style={styles.modalContent}>
                             <ThemedView style={styles.modalHeader}>
                                 <ThemedText style={styles.modalTitle}>Add Expenses</ThemedText>
@@ -1247,7 +1894,6 @@ export default function OthersScreen() {
                                                 placeholderTextColor="#8B7355"
                                                 value={row.description}
                                                 onChangeText={(value) => updateRow(index, 'description', value)}
-                                                returnKeyType="next"
                                             />
                                         </ThemedView>
                                         <ThemedView style={[styles.tableCell, { flex: 1 }]}>
@@ -1258,15 +1904,11 @@ export default function OthersScreen() {
                                                 value={row.cost}
                                                 onChangeText={(value) => updateRow(index, 'cost', value)}
                                                 keyboardType="decimal-pad"
-                                                returnKeyType="done"
                                             />
                                         </ThemedView>
                                         <ThemedView style={[styles.tableCell, { flex: 0.5 }]}>
                                             {expenseRows.length > 1 && (
-                                                <TouchableOpacity
-                                                    style={styles.removeButton}
-                                                    onPress={() => removeRow(index)}
-                                                >
+                                                <TouchableOpacity style={styles.removeButton} onPress={() => removeRow(index)}>
                                                     <Feather name="trash-2" size={16} color="#DC2626" />
                                                 </TouchableOpacity>
                                             )}
@@ -1280,9 +1922,7 @@ export default function OthersScreen() {
                                     <ThemedText style={styles.totalLabel}>Total</ThemedText>
                                 </ThemedView>
                                 <ThemedView style={[styles.tableCell, { flex: 1 }]}>
-                                    <ThemedText style={styles.totalValue}>
-                                        ₱{getTotalExpenses().toFixed(2)}
-                                    </ThemedText>
+                                    <ThemedText style={styles.totalValue}>₱{getTotalExpenses().toFixed(2)}</ThemedText>
                                 </ThemedView>
                                 <ThemedView style={[styles.tableCell, { flex: 0.5 }]} />
                             </ThemedView>
@@ -1313,26 +1953,11 @@ export default function OthersScreen() {
 }
 
 const styles = StyleSheet.create({
-    container: {
-        flex: 1,
-        backgroundColor: '#FFFEEA',
-    },
-    backgroundImage: {
-        flex: 1,
-    },
-    scrollContainer: {
-        flex: 1,
-        backgroundColor: 'transparent'
-    },
-    content: {
-        flex: 1,
-        padding: 16,
-        backgroundColor: 'transparent',
-    },
-    headerContainer: {
-        marginBottom: 16,
-        backgroundColor: 'transparent'
-    },
+    container: { flex: 1, backgroundColor: '#FFFEEA' },
+    backgroundImage: { flex: 1 },
+    scrollContainer: { flex: 1, backgroundColor: 'transparent' },
+    content: { flex: 1, padding: 16, backgroundColor: 'transparent' },
+    headerContainer: { marginBottom: 16, backgroundColor: 'transparent' },
     headerSection: {
         backgroundColor: 'rgba(223, 204, 175, 0.7)',
         borderRadius: 12,
@@ -1347,511 +1972,222 @@ const styles = StyleSheet.create({
         marginBottom: 8,
         backgroundColor: 'transparent'
     },
-    headerButtons: {
-        flexDirection: 'row',
-        gap: 8,
-        backgroundColor: 'transparent'
-    },
-    mainTitle: {
-        fontSize: 28,
-        color: '#854442',
-        fontFamily: 'LobsterTwoItalic',
-    },
+    headerButtons: { flexDirection: 'row', gap: 8, backgroundColor: 'transparent' },
+    mainTitle: { fontSize: 28, color: '#854442', fontFamily: 'LobsterTwoItalic' },
     reloadButton: {
-        width: 38,
-        height: 38,
-        borderRadius: 8,
+        width: 38, height: 38, borderRadius: 8,
         backgroundColor: '#F5E6D3',
-        justifyContent: 'center',
-        alignItems: 'center',
-        borderWidth: 1,
-        borderColor: '#854442',
+        justifyContent: 'center', alignItems: 'center',
+        borderWidth: 1, borderColor: '#854442',
     },
     bluetoothStatus: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        backgroundColor: '#E3F2FD',
-        padding: 8,
-        borderRadius: 6,
-        marginBottom: 12,
-        borderWidth: 1,
-        borderColor: '#007AFF',
+        flexDirection: 'row', alignItems: 'center',
+        backgroundColor: '#E3F2FD', padding: 8, borderRadius: 6,
+        marginBottom: 12, borderWidth: 1, borderColor: '#007AFF',
     },
     bluetoothStatusOffline: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        backgroundColor: '#FEF2F2',
-        padding: 8,
-        borderRadius: 6,
-        marginBottom: 12,
-        borderWidth: 1,
-        borderColor: '#DC2626',
+        flexDirection: 'row', alignItems: 'center',
+        backgroundColor: '#FEF2F2', padding: 8, borderRadius: 6,
+        marginBottom: 12, borderWidth: 1, borderColor: '#DC2626',
     },
-    bluetoothStatusText: {
-        fontSize: 12,
-        color: '#007AFF',
-        marginLeft: 8,
-        fontWeight: '500',
-    },
-    bluetoothStatusTextOffline: {
-        fontSize: 12,
-        color: '#DC2626',
-        marginLeft: 8,
-        fontWeight: '500',
-    },
+    bluetoothStatusText: { fontSize: 12, color: '#007AFF', marginLeft: 8, fontWeight: '500' },
+    bluetoothStatusTextOffline: { fontSize: 12, color: '#DC2626', marginLeft: 8, fontWeight: '500' },
     sectionCard: {
-        backgroundColor: '#E8D8C8',
-        borderRadius: 12,
-        padding: 16,
-        marginBottom: 12,
-        borderWidth: 1,
-        borderColor: '#854442',
+        backgroundColor: 'rgba(223, 204, 175, 0.7)',
+        borderRadius: 12, padding: 16, marginBottom: 12,
+        borderWidth: 1, borderColor: '#854442',
     },
     sectionHeader: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        marginBottom: 12,
-        backgroundColor: 'transparent'
+        flexDirection: 'row', alignItems: 'center',
+        marginBottom: 12, backgroundColor: 'transparent'
     },
     sectionIconContainer: {
-        width: 36,
-        height: 36,
-        borderRadius: 18,
-        backgroundColor: '#F5E6D3',
-        justifyContent: 'center',
-        alignItems: 'center',
-        marginRight: 12,
+        width: 36, height: 36, borderRadius: 18, backgroundColor: '#F5E6D3',
+        justifyContent: 'center', alignItems: 'center', marginRight: 12,
     },
     sectionTitle: {
-        fontSize: 18,
-        fontWeight: 'bold',
-        color: '#874E3B',
+        fontSize: 18, fontWeight: 'bold', color: '#874E3B',
         fontFamily: 'LobsterTwoRegular',
     },
+    logRefreshButton: {
+        marginLeft: 'auto',
+        width: 34, height: 34, borderRadius: 8,
+        backgroundColor: '#F5E6D3',
+        justifyContent: 'center', alignItems: 'center',
+        borderWidth: 1, borderColor: '#854442',
+    },
     buttonRow: {
-        flexDirection: 'row',
-        gap: 8,
-        marginBottom: 8,
-        backgroundColor: 'transparent'
+        flexDirection: 'row', gap: 8, marginBottom: 8, backgroundColor: 'transparent'
     },
     actionButton: {
-        flex: 1,
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'center',
-        backgroundColor: '#854442',
-        paddingVertical: 12,
-        paddingHorizontal: 12,
-        borderRadius: 8,
-        gap: 8,
-        borderWidth: 1,
-        borderColor: '#6B3E2D',
+        flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+        backgroundColor: '#854442', paddingVertical: 12, paddingHorizontal: 12,
+        borderRadius: 8, gap: 8, borderWidth: 1, borderColor: '#6B3E2D',
     },
-    actionButtonDisabled: {
-        backgroundColor: '#C4A484',
-        borderColor: '#6B3E2D',
-    },
-    actionButtonText: {
-        color: '#FFFEEA',
-        fontSize: 13,
-        fontWeight: 'bold',
-    },
-    addExpenseButton: {
-        backgroundColor: '#C4A484',
-        borderColor: '#6B3E2D',
-    },
-    // ✅ NEW: Preview button styles (light/outline so it's visually distinct from Print)
+    actionButtonDisabled: { backgroundColor: '#C4A484', borderColor: '#C4A484' },
+    actionButtonText: { color: '#FFFEEA', fontSize: 13, fontWeight: 'bold' },
+    addExpenseButton: { backgroundColor: '#854442', borderColor: '#854442' },
     previewButton: {
         backgroundColor: '#F5E6D3',
         borderColor: '#854442',
     },
-    previewButtonText: {
-        color: '#874E3B',
-        fontSize: 13,
-        fontWeight: 'bold',
-    },
-    // MODAL STYLES (COPIED FROM sales-expense.tsx)
-    modalOverlay: {
-        flex: 1,
-        backgroundColor: 'rgba(0, 0, 0, 0.5)',
-        justifyContent: 'flex-end',
-    },
-    modalScrollContainer: {
-        flexGrow: 1,
-        justifyContent: 'flex-end',
-        paddingHorizontal: 20,
-        paddingBottom: 20,
-    },
-    modalContent: {
-        backgroundColor: '#FFFEEA',
-        borderRadius: 16,
-        padding: 20,
-        borderWidth: 2,
-        borderColor: '#854442',
-        maxHeight: '80%',
-    },
-    modalHeader: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        marginBottom: 16,
-        backgroundColor: 'transparent'
-    },
-    modalHeaderLeft: {
-        flex: 1,
-        backgroundColor: 'transparent'
-    },
-    modalHeaderRight: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        backgroundColor: 'transparent'
-    },
-    modalTitle: {
-        fontSize: 20,
-        fontWeight: 'bold',
-        color: '#874E3B',
-    },
-    expensesCount: {
-        fontSize: 12,
-        color: '#8B7355',
-        marginTop: 2,
-    },
-    closeButton: {
-        padding: 4,
-    },
-    loadingContainer: {
-        padding: 20,
-        alignItems: 'center',
-    },
-    noDataContainer: {
-        height: 180,
-        justifyContent: 'center',
-        alignItems: 'center',
-    },
-    noDataText: {
-        fontSize: 12,
-        color: '#8B7355',
-        marginTop: 8,
-        textAlign: 'center',
-    },
-    printButton: {
-        width: 40,
-        height: 40,
-        borderRadius: 8,
-        backgroundColor: '#F5E6D3',
-        justifyContent: 'center',
-        alignItems: 'center',
-        borderWidth: 1,
-        borderColor: '#854442',
-    },
-    printButtonDisabled: {
-        backgroundColor: '#F5E6D3',
-        borderColor: '#C4A484',
-    },
-    exportSummary: {
-        backgroundColor: '#F5E6D3',
-        padding: 12,
-        borderRadius: 8,
-        marginBottom: 12,
-        borderWidth: 1,
-        borderColor: '#854442',
-    },
-    exportSummaryText: {
-        fontSize: 14,
-        fontWeight: 'bold',
-        color: '#874E3B',
-        textAlign: 'center',
-    },
-    expensesListContainer: {
-        maxHeight: 400,
-        marginBottom: 16,
-    },
-    expenseDocument: {
-        backgroundColor: '#F5E6D3',
-        borderRadius: 8,
-        padding: 12,
-        marginBottom: 12,
-        borderWidth: 1,
-        borderColor: '#854442',
-    },
-    expenseDocHeader: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        marginBottom: 8,
-        paddingBottom: 8,
-        borderBottomWidth: 1,
-        borderBottomColor: '#854442',
-        backgroundColor: 'transparent'
-    },
-    expenseDocDate: {
-        fontSize: 12,
-        fontWeight: '600',
-        color: '#5A3921',
-    },
-    expenseDocTotal: {
-        fontSize: 14,
-        fontWeight: 'bold',
-        color: '#874E3B',
-    },
-    expenseItem: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        paddingVertical: 4,
-        backgroundColor: 'transparent'
-    },
-    expenseDescription: {
-        flex: 2,
-        backgroundColor: 'transparent'
-    },
-    expenseCost: {
-        flex: 1,
-        alignItems: 'flex-end',
-        backgroundColor: 'transparent'
-    },
-    expenseText: {
-        fontSize: 12,
-        color: '#5A3921',
-    },
-    modalButtons: {
-        flexDirection: 'row',
-        gap: 12,
-        marginTop: 20,
-        backgroundColor: 'transparent'
-    },
-    modalButton: {
-        flex: 1,
-        paddingVertical: 12,
-        borderRadius: 8,
-        alignItems: 'center',
-        justifyContent: 'center',
-    },
-    closeExpenseButton: {
-        backgroundColor: '#874E3B',
-        borderWidth: 1,
-        borderColor: '#874E3B',
-    },
-    closeExpenseButtonText: {
-        color: '#FFFEEA',
-        fontWeight: 'bold',
-        fontSize: 16,
-    },
-    // ADD EXPENSE TABLE STYLES
-    tableHeader: {
-        flexDirection: 'row',
-        borderBottomWidth: 2,
-        borderBottomColor: '#874E3B',
-        marginBottom: 8,
-        paddingBottom: 8,
-        backgroundColor: 'transparent'
-    },
-    tableContainer: {
-        maxHeight: 200,
-    },
-    tableRow: {
-        flexDirection: 'row',
-        paddingVertical: 8,
-        alignItems: 'center',
-        backgroundColor: 'transparent'
-    },
-    totalRow: {
-        flexDirection: 'row',
-        borderTopWidth: 2,
-        borderTopColor: '#854442',
-        paddingVertical: 12,
-        marginTop: 8,
-        borderBottomWidth: 2,
-        backgroundColor: 'transparent',
-        borderBottomColor: '#854442',
-        borderLeftColor: '#854442',
-        borderLeftWidth: 2,
-        borderRightColor: '#854442',
-        borderRightWidth: 2
-    },
-    tableCell: {
-        paddingHorizontal: 8,
-        justifyContent: 'center',
-        backgroundColor: 'transparent'
-    },
-    headerCell: {
-        paddingVertical: 8,
-    },
-    headerText: {
-        fontSize: 16,
-        fontWeight: 'bold',
-        color: '#874E3B',
-        textAlign: 'center',
-    },
-    textInput: {
-        borderWidth: 1,
-        borderColor: '#854442',
-        borderRadius: 4,
-        padding: 8,
-        fontSize: 14,
-        color: '#5A3921',
-        backgroundColor: '#FFFEEA',
-        textAlign: 'center',
-    },
-    totalLabel: {
-        fontSize: 16,
-        fontWeight: 'bold',
-        color: '#874E3B',
-        textAlign: 'center',
-    },
-    totalValue: {
-        fontSize: 16,
-        fontWeight: 'bold',
-        color: '#16A34A',
-        textAlign: 'center',
-    },
-    addButton: {
-        width: 32,
-        height: 32,
-        borderRadius: 16,
-        backgroundColor: '#F0FDF4',
-        justifyContent: 'center',
-        alignItems: 'center',
-        borderWidth: 1,
-        borderColor: '#16A34A',
-    },
-    removeButton: {
-        width: 28,
-        height: 28,
-        borderRadius: 14,
-        backgroundColor: '#FEF2F2',
-        justifyContent: 'center',
-        alignItems: 'center',
-        borderWidth: 1,
-        borderColor: '#DC2626',
-    },
-    cancelButton: {
-        backgroundColor: '#F5E6D3',
-        borderWidth: 1,
-        borderColor: '#854442',
-    },
-    saveButton: {
-        backgroundColor: '#874E3B',
-        borderWidth: 1,
-        borderColor: '#874E3B',
-    },
-    saveButtonDisabled: {
-        backgroundColor: '#C4A484',
-        borderColor: '#C4A484',
-    },
-    cancelButtonText: {
-        color: '#874E3B',
-        fontWeight: 'bold',
-        fontSize: 16,
-    },
-    saveButtonText: {
-        color: '#FFFEEA',
-        fontWeight: 'bold',
-        fontSize: 16,
-    },
-    // ✅ NEW: PREVIEW MODAL STYLES
+    previewButtonText: { color: '#874E3B', fontSize: 13, fontWeight: 'bold' },
+    exportButton: { backgroundColor: '#854442', borderColor: '#854442' },
+    deleteButton: { backgroundColor: '#DC2626', borderColor: '#B91C1C' },
+    // PREVIEW MODAL
     previewModalOverlay: {
-        flex: 1,
-        backgroundColor: 'rgba(0, 0, 0, 0.5)',
-        justifyContent: 'center',
-        alignItems: 'center',
-        padding: 20,
+        flex: 1, backgroundColor: 'rgba(0,0,0,0.7)',
+        justifyContent: 'center', alignItems: 'center', padding: 16,
     },
     previewModalContainer: {
-        width: '90%',
-        maxHeight: '80%',
-        backgroundColor: '#FFFEEA',
-        borderRadius: 12,
-        borderWidth: 2,
-        borderColor: '#854442',
-        overflow: 'hidden',
-        shadowColor: '#000',
-        shadowOffset: { width: 0, height: 4 },
-        shadowOpacity: 0.3,
-        shadowRadius: 8,
-        elevation: 10,
+        width: '100%', maxWidth: 500, maxHeight: '85%',
+        backgroundColor: '#FFFEEA', borderRadius: 16,
+        borderWidth: 2, borderColor: '#854442', overflow: 'hidden',
     },
     previewModalHeader: {
-        flexDirection: 'row',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        padding: 16,
-        borderBottomWidth: 1,
-        borderBottomColor: '#E8D8C8',
-        backgroundColor: '#F5E6D3',
+        flexDirection: 'row', alignItems: 'center',
+        padding: 16, backgroundColor: '#F5E6D3',
+        borderBottomWidth: 1, borderBottomColor: '#854442',
     },
     previewModalTitle: {
-        fontSize: 18,
-        fontWeight: 'bold',
-        color: '#874E3B',
-        fontFamily: 'LobsterTwoRegular',
+        fontSize: 16, fontWeight: 'bold', color: '#874E3B',
+        fontFamily: 'LobsterTwoRegular',backgroundColor: '#F5E6D3',
     },
     previewModalSubtitle: {
-        fontSize: 11,
-        color: '#8B7355',
-        fontStyle: 'italic',
-        marginTop: 2,
+        fontSize: 11, color: '#8B7355', marginTop: 2, fontStyle: 'italic',backgroundColor: '#F5E6D3',
     },
     previewCloseButton: {
-        width: 32,
-        height: 32,
-        borderRadius: 16,
-        backgroundColor: '#FFFEEA',
-        justifyContent: 'center',
-        alignItems: 'center',
-        borderWidth: 1,
-        borderColor: '#854442',
+        width: 32, height: 32, borderRadius: 16, backgroundColor: '#FFFEEA',
+        justifyContent: 'center', alignItems: 'center',
+        borderWidth: 1, borderColor: '#854442',
     },
     previewScrollView: {
-        maxHeight: 400,
-        padding: 16,
-        backgroundColor: '#FFFFFF',
+        maxHeight: 400, padding: 16, backgroundColor: '#FFFEEA',
     },
     previewText: {
-        fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace',
-        fontSize: 12,
-        color: '#000000',
-        lineHeight: 18,
-        backgroundColor: '#FFFFFF',
+        fontSize: 11, fontFamily: 'monospace', color: '#5A3921', lineHeight: 16,
     },
     previewModalActions: {
-        flexDirection: 'row',
-        justifyContent: 'flex-end',
-        gap: 12,
-        padding: 16,
-        borderTopWidth: 1,
-        borderTopColor: '#E8D8C8',
-        backgroundColor: '#F5E6D3',
+        flexDirection: 'row', gap: 8, padding: 16,
+        backgroundColor: '#F5E6D3', borderTopWidth: 1, borderTopColor: '#854442',
     },
     previewCancelButton: {
-        paddingHorizontal: 20,
-        paddingVertical: 10,
-        borderRadius: 6,
-        backgroundColor: '#E8D8C8',
-        borderWidth: 1,
-        borderColor: '#854442',
-    },
-    previewCancelButtonText: {
-        color: '#854442',
-        fontSize: 14,
-        fontWeight: 'bold',
-    },
-    previewPrintButton: {
-        paddingHorizontal: 20,
-        paddingVertical: 10,
-        borderRadius: 6,
-        backgroundColor: '#854442',
-        flexDirection: 'row',
+        flex: 1, paddingVertical: 10, borderRadius: 6,
+        backgroundColor: '#E8D8C8', borderWidth: 1, borderColor: '#854442',
         alignItems: 'center',
-        justifyContent: 'center',
     },
-    previewPrintButtonDisabled: {
-        backgroundColor: '#C4A484',
+    previewCancelButtonText: { color: '#874E3B', fontWeight: 'bold' },
+    previewPrintButton: {
+        flex: 2, paddingVertical: 10, borderRadius: 6,
+        backgroundColor: '#854442', flexDirection: 'row',
+        alignItems: 'center', justifyContent: 'center',
     },
-    previewPrintButtonText: {
-        color: '#FFFEEA',
-        fontSize: 14,
-        fontWeight: 'bold',
+    previewPrintButtonDisabled: { backgroundColor: '#C4A484' },
+    previewPrintButtonText: { color: '#FFFEEA', fontWeight: 'bold' },
+    // MODAL (Expenses)
+    modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
+    modalScrollContainer: {
+        flexGrow: 1, justifyContent: 'flex-end',
+        paddingHorizontal: 20, paddingBottom: 20,
     },
+    modalContent: {
+        backgroundColor: '#FFFEEA', borderRadius: 16, padding: 20,
+        borderWidth: 2, borderColor: '#854442', maxHeight: '80%',
+    },
+    modalHeader: {
+        flexDirection: 'row', justifyContent: 'space-between',
+        alignItems: 'center', marginBottom: 16, backgroundColor: 'transparent',
+    },
+    modalHeaderLeft: { flex: 1, backgroundColor: 'transparent' },
+    modalHeaderRight: {
+        flexDirection: 'row', alignItems: 'center', gap: 8,
+        backgroundColor: 'transparent',
+    },
+    modalTitle: { fontSize: 20, fontWeight: 'bold', color: '#874E3B' },
+    expensesCount: { fontSize: 12, color: '#8B7355', marginTop: 2 },
+    closeButton: { padding: 4 },
+    loadingContainer: { padding: 20, alignItems: 'center' },
+    noDataContainer: { height: 180, justifyContent: 'center', alignItems: 'center' },
+    noDataText: { fontSize: 12, color: '#8B7355', marginTop: 8 },
+    printButton: {
+        width: 40, height: 40, borderRadius: 8, backgroundColor: '#F5E6D3',
+        justifyContent: 'center', alignItems: 'center',
+        borderWidth: 1, borderColor: '#854442',
+    },
+    printButtonDisabled: { backgroundColor: '#F5E6D3', borderColor: '#C4A484' },
+    exportSummary: {
+        backgroundColor: '#F5E6D3', padding: 12, borderRadius: 8,
+        marginBottom: 12, borderWidth: 1, borderColor: '#854442',
+    },
+    exportSummaryText: {
+        fontSize: 14, fontWeight: 'bold', color: '#874E3B', textAlign: 'center',
+    },
+    expensesListContainer: { maxHeight: 400, marginBottom: 16 },
+    expenseDocument: {
+        backgroundColor: '#F5E6D3', borderRadius: 8, padding: 12,
+        marginBottom: 12, borderWidth: 1, borderColor: '#854442',
+    },
+    expenseDocHeader: {
+        flexDirection: 'row', justifyContent: 'space-between',
+        alignItems: 'center', marginBottom: 8, paddingBottom: 8,
+        borderBottomWidth: 1, borderBottomColor: '#854442',
+        backgroundColor: 'transparent',
+    },
+    expenseDocDate: { fontSize: 12, fontWeight: '600', color: '#5A3921' },
+    expenseDocTotal: { fontSize: 14, fontWeight: 'bold', color: '#874E3B' },
+    expenseItem: {
+        flexDirection: 'row', justifyContent: 'space-between',
+        alignItems: 'center', paddingVertical: 4, backgroundColor: 'transparent',
+    },
+    expenseDescription: { flex: 2, backgroundColor: 'transparent' },
+    expenseCost: { flex: 1, alignItems: 'flex-end', backgroundColor: 'transparent' },
+    expenseText: { fontSize: 12, color: '#5A3921' },
+    modalButtons: { flexDirection: 'row', gap: 12, marginTop: 20, backgroundColor: 'transparent' },
+    modalButton: {
+        flex: 1, paddingVertical: 12, borderRadius: 8,
+        alignItems: 'center', justifyContent: 'center',
+    },
+    closeExpenseButton: { backgroundColor: '#874E3B', borderWidth: 1, borderColor: '#874E3B' },
+    closeExpenseButtonText: { color: '#FFFEEA', fontWeight: 'bold', fontSize: 16 },
+    tableHeader: {
+        flexDirection: 'row', borderBottomWidth: 2, borderBottomColor: '#874E3B',
+        marginBottom: 8, paddingBottom: 8, backgroundColor: 'transparent',
+    },
+    tableContainer: { maxHeight: 200 },
+    tableRow: {
+        flexDirection: 'row', paddingVertical: 8, alignItems: 'center',
+        backgroundColor: 'transparent',
+    },
+    totalRow: {
+        flexDirection: 'row', borderTopWidth: 2, borderTopColor: '#854442',
+        paddingVertical: 12, marginTop: 8, borderBottomWidth: 2,
+        backgroundColor: 'transparent', borderBottomColor: '#854442',
+        borderLeftColor: '#854442', borderLeftWidth: 2,
+        borderRightColor: '#854442', borderRightWidth: 2,
+    },
+    tableCell: { paddingHorizontal: 8, justifyContent: 'center', backgroundColor: 'transparent' },
+    headerCell: { paddingVertical: 8 },
+    headerText: { fontSize: 16, fontWeight: 'bold', color: '#874E3B', textAlign: 'center' },
+    textInput: {
+        borderWidth: 1, borderColor: '#854442', borderRadius: 4,
+        padding: 8, fontSize: 14, color: '#5A3921',
+        backgroundColor: '#FFFEEA', textAlign: 'center',
+    },
+    totalLabel: { fontSize: 16, fontWeight: 'bold', color: '#874E3B', textAlign: 'center' },
+    totalValue: { fontSize: 16, fontWeight: 'bold', color: '#16A34A', textAlign: 'center' },
+    addButton: {
+        width: 32, height: 32, borderRadius: 16, backgroundColor: '#F0FDF4',
+        justifyContent: 'center', alignItems: 'center',
+        borderWidth: 1, borderColor: '#16A34A',
+    },
+    removeButton: {
+        width: 28, height: 28, borderRadius: 14, backgroundColor: '#FEF2F2',
+        justifyContent: 'center', alignItems: 'center',
+        borderWidth: 1, borderColor: '#DC2626',
+    },
+    cancelButton: { backgroundColor: '#F5E6D3', borderWidth: 1, borderColor: '#854442' },
+    saveButton: { backgroundColor: '#874E3B', borderWidth: 1, borderColor: '#874E3B' },
+    saveButtonDisabled: { backgroundColor: '#C4A484', borderColor: '#C4A484' },
+    cancelButtonText: { color: '#874E3B', fontWeight: 'bold', fontSize: 16 },
+    saveButtonText: { color: '#FFFEEA', fontWeight: 'bold', fontSize: 16 },
 });

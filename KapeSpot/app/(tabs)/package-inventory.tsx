@@ -25,6 +25,7 @@ import {
     addDoc,
     deleteDoc,
     doc,
+    updateDoc,
 } from 'firebase/firestore';
 import { app } from '@/lib/firebase-config';
 
@@ -89,6 +90,12 @@ export default function PackageInventoryScreen() {
     // Table items dropdown
     const [tableItemsModalVisible, setTableItemsModalVisible] = useState(false);
     const [activeTableRow, setActiveTableRow] = useState<PackageInventory | null>(null);
+
+    // ✅ NEW: Edit Stocks Modal
+    const [editStocksModalVisible, setEditStocksModalVisible] = useState(false);
+    const [editTarget, setEditTarget] = useState<PackageInventory | null>(null);
+    const [addStocksInput, setAddStocksInput] = useState('');
+    const [updatingStocks, setUpdatingStocks] = useState(false);
 
     // ============ CONNECTION MODE ============
     const getConnectionMode = async (): Promise<'online' | 'offline'> => {
@@ -441,6 +448,78 @@ export default function PackageInventoryScreen() {
         setTableItemsModalVisible(true);
     };
 
+    // ============ ✅ NEW: EDIT STOCKS ============
+    const openEditStocksModal = (row: PackageInventory) => {
+        if (!isAdmin) {
+            Alert.alert('Access Denied', 'Only administrators can edit stocks.');
+            return;
+        }
+        setEditTarget(row);
+        setAddStocksInput('');
+        setEditStocksModalVisible(true);
+    };
+
+    const closeEditStocksModal = () => {
+        setEditStocksModalVisible(false);
+        setEditTarget(null);
+        setAddStocksInput('');
+        setUpdatingStocks(false);
+    };
+
+    const handleSaveStocks = async () => {
+        if (!editTarget) return;
+
+        const addValue = parseInt(addStocksInput);
+        if (isNaN(addValue) || addValue <= 0) {
+            Alert.alert('Error', 'Please enter a valid stock amount to add (must be greater than 0).');
+            return;
+        }
+
+        const newTotal = editTarget.stock + addValue;
+
+        setUpdatingStocks(true);
+        try {
+            const syncService = OfflineSyncService.getInstance();
+            const mode = await getConnectionMode();
+
+            // 1) Update Firebase if online and has firebaseId
+            if (mode === 'online' && editTarget.firebaseId) {
+                const ref = doc(db, 'packageInventory', editTarget.firebaseId);
+                await updateDoc(ref, {
+                    stock: newTotal,
+                    updated_at: new Date().toISOString(),
+                });
+            }
+
+            // 2) Update local storage
+            const currentLocal = await syncService.getItem('packageInventory');
+            const localList: PackageInventory[] = currentLocal ? JSON.parse(currentLocal) : [];
+            const updatedLocal = localList.map((x: PackageInventory) =>
+                x.id === editTarget.id ? { ...x, stock: newTotal } : x
+            );
+            await syncService.setItem('packageInventory', JSON.stringify(updatedLocal));
+
+            // 3) Update UI state
+            setInventoryList(prev =>
+                prev.map(x => (x.id === editTarget.id ? { ...x, stock: newTotal } : x))
+            );
+
+            Alert.alert(
+                'Success',
+                `Stocks updated: ${editTarget.stock} + ${addValue} = ${newTotal}${
+                    mode === 'online' ? ' (synced to Firebase)' : ' (saved locally)'
+                }`
+            );
+
+            closeEditStocksModal();
+        } catch (e) {
+            console.error(e);
+            Alert.alert('Error', `Failed to update stocks: ${e instanceof Error ? e.message : 'Unknown'}`);
+        } finally {
+            setUpdatingStocks(false);
+        }
+    };
+
     // ============ RENDER ============
     return (
         <ThemedView style={styles.container}>
@@ -552,6 +631,13 @@ export default function PackageInventoryScreen() {
 
                                                         {isAdmin && (
                                                             <ThemedView style={styles.actionsCell}>
+                                                                {/* ✅ NEW: Edit Stocks button */}
+                                                                <TouchableOpacity
+                                                                    style={styles.editButton}
+                                                                    onPress={() => openEditStocksModal(row)}
+                                                                >
+                                                                    <Feather name="edit-2" size={16} color="#874E3B" />
+                                                                </TouchableOpacity>
                                                                 <TouchableOpacity
                                                                     style={styles.deleteButton}
                                                                     onPress={() => handleDeleteGroup(row)}
@@ -916,6 +1002,97 @@ export default function PackageInventoryScreen() {
                         </ThemedView>
                     </TouchableOpacity>
                 </Modal>
+
+                {/* ============ ✅ NEW: EDIT STOCKS MODAL ============ */}
+                <Modal
+                    visible={editStocksModalVisible}
+                    animationType="slide"
+                    transparent={true}
+                    onRequestClose={closeEditStocksModal}
+                >
+                    <ThemedView style={styles.modalOverlay}>
+                        <ThemedView style={styles.modalContainer}>
+                            <ThemedView style={styles.modalHeader}>
+                                <ThemedText style={styles.modalTitle}>
+                                    Edit Stocks — {editTarget?.name}
+                                </ThemedText>
+                                <TouchableOpacity style={styles.closeButton} onPress={closeEditStocksModal}>
+                                    <Feather name="x" size={20} color="#874E3B" />
+                                </TouchableOpacity>
+                            </ThemedView>
+
+                            <ScrollView style={styles.modalContentScroll} keyboardShouldPersistTaps="handled">
+                                <ThemedView style={styles.modalContent}>
+                                    {/* Item name / group name info */}
+                                    <ThemedView style={styles.editStockInfoRow}>
+                                        <ThemedText style={styles.editStockInfoLabel}>Category:</ThemedText>
+                                        <ThemedText style={styles.editStockInfoValue}>{editTarget?.category}</ThemedText>
+                                    </ThemedView>
+                                    <ThemedView style={styles.editStockInfoRow}>
+                                        <ThemedText style={styles.editStockInfoLabel}>Items:</ThemedText>
+                                        <ThemedText style={styles.editStockInfoValue} numberOfLines={2}>
+                                            {editTarget?.items.join(', ') || '—'}
+                                        </ThemedText>
+                                    </ThemedView>
+
+                                    {/* CURRENT STOCKS (read-only) */}
+                                    <ThemedView style={styles.inputContainer}>
+                                        <ThemedText style={styles.inputLabel}>Current Stocks:</ThemedText>
+                                        <ThemedView style={styles.readOnlyBox}>
+                                            <ThemedText style={styles.readOnlyText}>
+                                                {editTarget?.stock ?? 0}
+                                            </ThemedText>
+                                        </ThemedView>
+                                    </ThemedView>
+
+                                    {/* ADD STOCKS (editable) */}
+                                    <ThemedView style={styles.inputContainer}>
+                                        <ThemedText style={styles.inputLabel}>Add Stocks:</ThemedText>
+                                        <TextInput
+                                            style={styles.textInput}
+                                            value={addStocksInput}
+                                            onChangeText={(t) => setAddStocksInput(t.replace(/[^0-9]/g, ''))}
+                                            keyboardType="numeric"
+                                            placeholder="Enter amount to add"
+                                            placeholderTextColor="#9CA3AF"
+                                        />
+                                    </ThemedView>
+
+                                    {/* Preview new total */}
+                                    {addStocksInput.trim() !== '' && !isNaN(parseInt(addStocksInput)) && (
+                                        <ThemedView style={styles.previewTotalBox}>
+                                            <ThemedText style={styles.previewTotalLabel}>New Total:</ThemedText>
+                                            <ThemedText style={styles.previewTotalValue}>
+                                                {(editTarget?.stock ?? 0) + (parseInt(addStocksInput) || 0)}
+                                            </ThemedText>
+                                        </ThemedView>
+                                    )}
+                                </ThemedView>
+                            </ScrollView>
+
+                            <ThemedView style={styles.modalActions}>
+                                <TouchableOpacity
+                                    style={styles.cancelModalButton}
+                                    onPress={closeEditStocksModal}
+                                    disabled={updatingStocks}
+                                >
+                                    <ThemedText style={styles.cancelModalButtonText}>Cancel</ThemedText>
+                                </TouchableOpacity>
+                                <TouchableOpacity
+                                    style={styles.saveModalButton}
+                                    onPress={handleSaveStocks}
+                                    disabled={updatingStocks}
+                                >
+                                    {updatingStocks ? (
+                                        <ActivityIndicator size="small" color="#FFFEEA" />
+                                    ) : (
+                                        <ThemedText style={styles.saveModalButtonText}>Save Changes</ThemedText>
+                                    )}
+                                </TouchableOpacity>
+                            </ThemedView>
+                        </ThemedView>
+                    </ThemedView>
+                </Modal>
             </ImageBackground>
         </ThemedView>
     );
@@ -1032,6 +1209,12 @@ const styles = StyleSheet.create({
         width: 130, flexDirection: 'row',
         justifyContent: 'center', alignItems: 'center',
         gap: 8, backgroundColor: 'transparent',
+    },
+    editButton: {
+        width: 32, height: 32, borderRadius: 6,
+        backgroundColor: '#F5E6D3',
+        justifyContent: 'center', alignItems: 'center',
+        borderWidth: 1, borderColor: '#874E3B',
     },
     deleteButton: {
         width: 32, height: 32, borderRadius: 6,
@@ -1252,5 +1435,60 @@ const styles = StyleSheet.create({
         fontSize: 18,
         fontWeight: 'bold',
         color: '#874E3B',
+    },
+
+    // ✅ NEW: Edit Stocks styles
+    editStockInfoRow: {
+        flexDirection: 'row',
+        marginBottom: 6,
+        backgroundColor: 'transparent',
+    },
+    editStockInfoLabel: {
+        width: 80,
+        fontSize: 13,
+        color: '#5A3921',
+        fontWeight: '600',
+    },
+    editStockInfoValue: {
+        flex: 1,
+        fontSize: 13,
+        color: '#874E3B',
+        fontWeight: '500',
+    },
+    readOnlyBox: {
+        backgroundColor: '#E2E1CD',
+        borderWidth: 2,
+        borderColor: '#B8B79D',
+        borderRadius: 8,
+        paddingHorizontal: 12,
+        paddingVertical: 12,
+        minHeight: 48,
+        justifyContent: 'center',
+    },
+    readOnlyText: {
+        fontSize: 18,
+        fontWeight: 'bold',
+        color: '#874E3B',
+    },
+    previewTotalBox: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        marginTop: 16,
+        padding: 12,
+        backgroundColor: '#D4EDDA',
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: '#16A34A',
+    },
+    previewTotalLabel: {
+        fontSize: 14,
+        fontWeight: '700',
+        color: '#166534',
+    },
+    previewTotalValue: {
+        fontSize: 20,
+        fontWeight: 'bold',
+        color: '#166534',
     },
 });

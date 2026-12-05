@@ -3,7 +3,6 @@ import { useState, useEffect } from 'react';
 import {
     StyleSheet,
     ScrollView,
-    TextInput,
     TouchableOpacity,
     ImageBackground,
     Alert,
@@ -16,10 +15,8 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Feather } from "@expo/vector-icons";
 import Navbar from '@/components/Navbar';
-import { NetworkScanner } from '@/lib/network-scanner';
 import { useFocusEffect } from '@react-navigation/native';
 import React from 'react';
-import { OfflineSyncService } from '@/lib/offline-sync';
 import {
     getFirestore,
     collection,
@@ -27,7 +24,6 @@ import {
     updateDoc,
     doc,
     query,
-    where,
     orderBy,
     onSnapshot
 } from 'firebase/firestore';
@@ -54,14 +50,14 @@ interface OrderData {
     cupsUsed?: number;
     allItemsReady?: boolean;
     notes?: string;
-    // ✅ NEW: Payment details
+    // ✅ Payment details
     paymentMethod?: 'cash' | 'e-wallet';
     cashAmount?: number;
     change?: number;
     referenceNumber?: string;
 }
 
-// ✅ NEW: packageInventory group shape
+// ✅ packageInventory group shape
 interface PackageInventoryGroup {
     id: string;
     name: string;
@@ -69,7 +65,6 @@ interface PackageInventoryGroup {
     items: string[];
     stock: number;
     firebaseId?: string;
-    isOffline?: boolean;
     created_at?: string;
 }
 
@@ -85,7 +80,6 @@ export const getOrderNumberIndicator = (orders: OrderData[], orderId: string) =>
 export default function OrderStatusScreen() {
     const [orders, setOrders] = useState<OrderData[]>([]);
     const [loading, setLoading] = useState(false);
-    const [isOnlineMode, setIsOnlineMode] = useState<boolean>(false);
     const [selectedOrder, setSelectedOrder] = useState<OrderData | null>(null);
     const [showActionModal, setShowActionModal] = useState(false);
     const [selectedOrderType, setSelectedOrderType] = useState<'all' | 'dine-in' | 'take-out'>('all');
@@ -97,31 +91,15 @@ export default function OrderStatusScreen() {
 
     const db = getFirestore(app);
 
-    const getConnectionMode = async (): Promise<'online' | 'offline'> => {
-        try {
-            const mode = await NetworkScanner.getApiBaseUrl();
-            const isOnline = mode === 'online';
-            setIsOnlineMode(isOnline);
-            return mode;
-        } catch (error) {
-            console.log('❌ Error checking connection mode:', error);
-            setIsOnlineMode(false);
-            return 'offline';
-        }
-    };
-
     // ============================================================
-    // ✅ NEW FUNCTION: Revert packageInventory.stock
+    // ✅ Revert packageInventory.stock directly in Firebase
     // ============================================================
     const revertPackageInventoryStocks = async (
-        itemsToRevert: { name: string; quantity: number }[],
-        connectionMode: 'online' | 'offline'
+        itemsToRevert: { name: string; quantity: number }[]
     ) => {
         try {
-            const syncService = OfflineSyncService.getInstance();
             console.log('📦 [PACKAGE INVENTORY REVERT] Starting stock revert...');
 
-            // Build map of item name → qty to add back
             const qtyByName: Record<string, number> = {};
             for (const it of itemsToRevert) {
                 qtyByName[it.name] = (qtyByName[it.name] || 0) + it.quantity;
@@ -134,122 +112,52 @@ export default function OrderStatusScreen() {
 
             console.log('📦 Items to revert:', qtyByName);
 
-            if (connectionMode === 'online') {
-                // Fetch groups from Firebase
-                const snap = await getDocs(collection(db, 'packageInventory'));
-                const groups: PackageInventoryGroup[] = snap.docs.map(d => {
-                    const data = d.data();
-                    let items: string[] = [];
-                    if (Array.isArray(data.items)) {
-                        items = data.items.filter((x: any) => typeof x === 'string');
-                    } else if (typeof data.itemName === 'string' && data.itemName) {
-                        items = [data.itemName];
-                    }
-                    return {
-                        id: d.id,
-                        name: data.name || '',
-                        category: data.category || '',
-                        items,
-                        stock:
-                            typeof data.stock === 'number'
-                                ? data.stock
-                                : (data.stockPackage || 0),
-                        firebaseId: d.id,
-                        isOffline: false,
-                        created_at: data.created_at || '',
-                    };
-                });
+            const snap = await getDocs(collection(db, 'packageInventory'));
+            const groups: PackageInventoryGroup[] = snap.docs.map(d => {
+                const data = d.data();
+                let items: string[] = [];
+                if (Array.isArray(data.items)) {
+                    items = data.items.filter((x: any) => typeof x === 'string');
+                } else if (typeof data.itemName === 'string' && data.itemName) {
+                    items = [data.itemName];
+                }
+                return {
+                    id: d.id,
+                    name: data.name || '',
+                    category: data.category || '',
+                    items,
+                    stock:
+                        typeof data.stock === 'number'
+                            ? data.stock
+                            : (data.stockPackage || 0),
+                    firebaseId: d.id,
+                    created_at: data.created_at || '',
+                };
+            });
 
-                for (const group of groups) {
-                    let revertQty = 0;
-                    for (const itemName of group.items) {
-                        if (qtyByName[itemName]) {
-                            revertQty += qtyByName[itemName];
-                        }
-                    }
-                    if (revertQty <= 0) continue;
-
-                    const newStock = group.stock + revertQty;
-
-                    try {
-                        const groupDoc = doc(db, 'packageInventory', group.id);
-                        await updateDoc(groupDoc, {
-                            stock: newStock,
-                            updated_at: new Date().toISOString(),
-                        });
-                        console.log(
-                            `✅ Firebase packageInventory reverted: ${group.name} — ${group.category} (${group.stock} → ${newStock}, +${revertQty})`
-                        );
-                    } catch (fbErr) {
-                        console.log('⚠️ Firebase packageInventory revert failed:', fbErr);
-                    }
-
-                    // Update local backup
-                    try {
-                        const currentLocal = await syncService.getItem('packageInventory');
-                        const localList: PackageInventoryGroup[] = currentLocal ? JSON.parse(currentLocal) : [];
-                        const updatedLocal = localList.map(g =>
-                            g.id === group.id ? { ...g, stock: newStock } : g
-                        );
-                        await syncService.setItem('packageInventory', JSON.stringify(updatedLocal));
-                    } catch (lErr) {
-                        console.log('⚠️ Local packageInventory backup failed:', lErr);
+            for (const group of groups) {
+                let revertQty = 0;
+                for (const itemName of group.items) {
+                    if (qtyByName[itemName]) {
+                        revertQty += qtyByName[itemName];
                     }
                 }
-            } else {
-                // OFFLINE: update local storage only + queue pending
-                const currentLocal = await syncService.getItem('packageInventory');
-                const localList: PackageInventoryGroup[] = currentLocal ? JSON.parse(currentLocal) : [];
+                if (revertQty <= 0) continue;
 
-                if (localList.length === 0) {
-                    console.log('📦 No local packageInventory found — skipping');
-                    return;
-                }
+                const newStock = group.stock + revertQty;
 
-                const updatedLocal = localList.map(group => {
-                    const groupItems: string[] = Array.isArray(group.items)
-                        ? group.items
-                        : (group as any).itemName ? [(group as any).itemName] : [];
-
-                    let revertQty = 0;
-                    for (const itemName of groupItems) {
-                        if (qtyByName[itemName]) revertQty += qtyByName[itemName];
-                    }
-                    if (revertQty <= 0) return group;
-
-                    const newStock = (group.stock || 0) + revertQty;
+                try {
+                    const groupDoc = doc(db, 'packageInventory', group.id);
+                    await updateDoc(groupDoc, {
+                        stock: newStock,
+                        updated_at: new Date().toISOString(),
+                    });
                     console.log(
-                        `✅ Local packageInventory reverted: ${group.name} — ${group.category} (${group.stock} → ${newStock}, +${revertQty})`
+                        `✅ Firebase packageInventory reverted: ${group.name} — ${group.category} (${group.stock} → ${newStock}, +${revertQty})`
                     );
-
-                    const pendingItem = {
-                        id: `pkg_inv_revert_${group.id}_${Date.now()}`,
-                        type: 'UPDATE_ITEM' as const,
-                        data: {
-                            firebaseId: group.firebaseId,
-                            stock: newStock,
-                            source: 'packageInventory',
-                        },
-                        timestamp: Date.now(),
-                        retryCount: 0,
-                    };
-                    return { ...group, stock: newStock, _pending: pendingItem } as any;
-                });
-
-                await syncService.setItem('packageInventory', JSON.stringify(
-                    updatedLocal.map((g: any) => {
-                        const { _pending, ...rest } = g;
-                        return rest;
-                    })
-                ));
-
-                const pendingItems = await syncService.getPendingItems();
-                for (const g of updatedLocal as any[]) {
-                    if (g._pending) pendingItems.push(g._pending);
+                } catch (fbErr) {
+                    console.log('⚠️ Firebase packageInventory revert failed:', fbErr);
                 }
-                await syncService.setItem('pendingItems', JSON.stringify(pendingItems));
-
-                console.log('📬 Package inventory revert queued for sync (offline)');
             }
 
             console.log('🎉 [PACKAGE INVENTORY REVERT] Complete');
@@ -275,22 +183,21 @@ export default function OrderStatusScreen() {
 
                     const firebaseOrders: OrderData[] = [];
 
-                    snapshot.forEach((doc) => {
-                        const data = doc.data();
+                    snapshot.forEach((docSnap) => {
+                        const data = docSnap.data();
                         const order: OrderData = {
-                            orderId: data.orderId || doc.id,
+                            orderId: data.orderId || docSnap.id,
                             customerName: data.customerName || 'Unknown Customer',
                             items: data.items || [],
                             subtotal: Number(data.subtotal) || 0,
                             total: Number(data.total) || 0,
                             timestamp: data.timestamp || data.created_at || new Date().toISOString(),
                             status: data.status || 'unpaid',
-                            firebaseId: doc.id,
+                            firebaseId: docSnap.id,
                             orderType: data.order_type || data.orderType || 'dine-in',
                             cupsUsed: data.cups_used || data.cupsUsed || 0,
                             allItemsReady: data.allItemsReady || false,
                             notes: data.notes || '',
-                            // ✅ NEW: Map payment fields
                             paymentMethod: data.payment_method || data.paymentMethod,
                             cashAmount: data.cash_amount || data.cashAmount,
                             change: data.change_amount || data.change,
@@ -329,71 +236,43 @@ export default function OrderStatusScreen() {
     const loadOrders = async () => {
         setLoading(true);
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
+            const ordersCollection = collection(db, 'orders');
+            const ordersQuery = query(ordersCollection, orderBy('timestamp', 'desc'));
+            const ordersSnapshot = await getDocs(ordersQuery);
 
-            let allOrders: OrderData[] = [];
+            const firebaseOrders: OrderData[] = ordersSnapshot.docs.map(docSnap => {
+                const data = docSnap.data();
+                return {
+                    orderId: data.orderId || docSnap.id,
+                    customerName: data.customerName || 'Unknown Customer',
+                    items: data.items || [],
+                    subtotal: Number(data.subtotal) || 0,
+                    total: Number(data.total) || 0,
+                    timestamp: data.timestamp || data.created_at || new Date().toISOString(),
+                    status: data.status || 'unpaid',
+                    firebaseId: docSnap.id,
+                    orderType: data.order_type || data.orderType || 'dine-in',
+                    cupsUsed: data.cups_used || data.cupsUsed || 0,
+                    allItemsReady: data.allItemsReady || false,
+                    notes: data.notes || '',
+                    paymentMethod: data.payment_method || data.paymentMethod,
+                    cashAmount: data.cash_amount || data.cashAmount,
+                    change: data.change_amount || data.change,
+                    referenceNumber: data.reference_number || data.referenceNumber
+                };
+            });
 
-            if (connectionMode === 'offline') {
-                const localOrders = await syncService.getPendingReceipts();
-                allOrders = localOrders.filter(order => order.status === 'unpaid');
-                setHasFirebaseData(false);
-            } else {
-                try {
-                    const ordersCollection = collection(db, 'orders');
-                    const ordersQuery = query(ordersCollection, orderBy('timestamp', 'desc'));
-                    const ordersSnapshot = await getDocs(ordersQuery);
-
-                    const firebaseOrders: OrderData[] = ordersSnapshot.docs.map(doc => {
-                        const data = doc.data();
-                        return {
-                            orderId: data.orderId || doc.id,
-                            customerName: data.customerName || 'Unknown Customer',
-                            items: data.items || [],
-                            subtotal: Number(data.subtotal) || 0,
-                            total: Number(data.total) || 0,
-                            timestamp: data.timestamp || data.created_at || new Date().toISOString(),
-                            status: data.status || 'unpaid',
-                            firebaseId: doc.id,
-                            orderType: data.order_type || data.orderType || 'dine-in',
-                            cupsUsed: data.cups_used || data.cupsUsed || 0,
-                            allItemsReady: data.allItemsReady || false,
-                            notes: data.notes || '',
-                            // ✅ NEW: Map payment fields
-                            paymentMethod: data.payment_method || data.paymentMethod,
-                            cashAmount: data.cash_amount || data.cashAmount,
-                            change: data.change_amount || data.change,
-                            referenceNumber: data.reference_number || data.referenceNumber
-                        };
-                    });
-
-                    setHasFirebaseData(firebaseOrders.length > 0);
-                    allOrders = firebaseOrders.filter(order => order.status === 'unpaid');
-                    setupRealtimeListener();
-                } catch (firebaseError) {
-                    console.log('⚠️ Failed to load from Firebase, falling back to local storage:', firebaseError);
-                    const localOrders = await syncService.getPendingReceipts();
-                    allOrders = localOrders.filter(order => order.status === 'unpaid');
-                    setHasFirebaseData(false);
-                }
-            }
-
-            setOrders(allOrders);
+            setHasFirebaseData(firebaseOrders.length > 0);
+            const unpaidOrders = firebaseOrders.filter(order => order.status === 'unpaid');
+            setOrders(unpaidOrders);
             setLastUpdate(new Date().toLocaleTimeString());
+
+            setupRealtimeListener();
         } catch (error) {
-            console.error('❌ Error loading orders:', error);
-            try {
-                const syncService = OfflineSyncService.getInstance();
-                const localOrders = await syncService.getPendingReceipts();
-                const filteredOrders = localOrders.filter(order => order.status === 'unpaid');
-                setOrders(filteredOrders);
-                setHasFirebaseData(false);
-                setLastUpdate(new Date().toLocaleTimeString());
-            } catch (fallbackError) {
-                console.error('❌ Emergency fallback failed:', fallbackError);
-                setOrders([]);
-                setHasFirebaseData(false);
-            }
+            console.error('❌ Error loading orders from Firebase:', error);
+            Alert.alert('Error', 'Failed to load orders from Firebase. Please check your connection.');
+            setOrders([]);
+            setHasFirebaseData(false);
         } finally {
             setLoading(false);
         }
@@ -401,14 +280,11 @@ export default function OrderStatusScreen() {
 
     const checkFirebaseData = async () => {
         try {
-            const connectionMode = await getConnectionMode();
-            if (connectionMode === 'online') {
-                setCheckingFirebase(true);
-                const ordersCollection = collection(db, 'orders');
-                const snapshot = await getDocs(ordersCollection);
-                const hasData = !snapshot.empty;
-                setHasFirebaseData(hasData);
-            }
+            setCheckingFirebase(true);
+            const ordersCollection = collection(db, 'orders');
+            const snapshot = await getDocs(ordersCollection);
+            const hasData = !snapshot.empty;
+            setHasFirebaseData(hasData);
         } catch (error) {
             console.log('❌ Error checking Firebase data:', error);
             setHasFirebaseData(false);
@@ -432,71 +308,44 @@ export default function OrderStatusScreen() {
         return order.orderType === selectedOrderType;
     });
 
+    // ============================================================
+    // ✅ toggleItemReady — direct Firebase write
+    // ============================================================
     const toggleItemReady = async (orderId: string, itemIndex: number) => {
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
+            const order = orders.find(o => o.orderId === orderId);
+            if (!order || !order.firebaseId) {
+                Alert.alert('Error', 'Order not found in Firebase');
+                return;
+            }
 
-            setOrders(prevOrders => {
-                return prevOrders.map(order => {
-                    if (order.orderId === orderId) {
-                        const updatedItems = [...order.items];
-                        updatedItems[itemIndex] = {
-                            ...updatedItems[itemIndex],
-                            ready: !updatedItems[itemIndex].ready
-                        };
-                        const allItemsReady = updatedItems.every(item => item.ready || item.cancelled);
-                        return { ...order, items: updatedItems, allItemsReady };
-                    }
-                    return order;
-                });
-            });
+            const updatedItems = [...order.items];
+            updatedItems[itemIndex] = {
+                ...updatedItems[itemIndex],
+                ready: !updatedItems[itemIndex].ready
+            };
+            const allItemsReady = updatedItems.every(item => item.ready || item.cancelled);
 
+            // Optimistic UI update
+            setOrders(prevOrders =>
+                prevOrders.map(o =>
+                    o.orderId === orderId
+                        ? { ...o, items: updatedItems, allItemsReady }
+                        : o
+                )
+            );
             if (selectedOrder && selectedOrder.orderId === orderId) {
-                setSelectedOrder(prev => {
-                    if (!prev) return null;
-                    const updatedItems = [...prev.items];
-                    updatedItems[itemIndex] = {
-                        ...updatedItems[itemIndex],
-                        ready: !updatedItems[itemIndex].ready
-                    };
-                    const allItemsReady = updatedItems.every(item => item.ready || item.cancelled);
-                    return { ...prev, items: updatedItems, allItemsReady };
-                });
+                setSelectedOrder(prev =>
+                    prev ? { ...prev, items: updatedItems, allItemsReady } : null
+                );
             }
 
-            const pendingReceipts = await syncService.getItem('pendingReceipts');
-            const localOrders: OrderData[] = pendingReceipts ? JSON.parse(pendingReceipts) : [];
-
-            const updatedLocalOrders = localOrders.map(order => {
-                if (order.orderId === orderId) {
-                    const updatedItems = [...order.items];
-                    updatedItems[itemIndex] = {
-                        ...updatedItems[itemIndex],
-                        ready: !updatedItems[itemIndex].ready
-                    };
-                    const allItemsReady = updatedItems.every(item => item.ready || item.cancelled);
-                    return { ...order, items: updatedItems, allItemsReady };
-                }
-                return order;
+            const orderDoc = doc(db, 'orders', order.firebaseId);
+            await updateDoc(orderDoc, {
+                items: updatedItems,
+                allItemsReady,
+                updated_at: new Date().toISOString()
             });
-
-            await syncService.setItem('pendingReceipts', JSON.stringify(updatedLocalOrders));
-
-            if (connectionMode === 'online') {
-                const orderToUpdate = orders.find(order => order.orderId === orderId);
-                if (orderToUpdate && orderToUpdate.firebaseId) {
-                    const orderDoc = doc(db, 'orders', orderToUpdate.firebaseId);
-                    const currentOrder = updatedLocalOrders.find(order => order.orderId === orderId);
-                    if (currentOrder) {
-                        await updateDoc(orderDoc, {
-                            items: currentOrder.items,
-                            allItemsReady: currentOrder.allItemsReady,
-                            updated_at: new Date().toISOString()
-                        });
-                    }
-                }
-            }
         } catch (error) {
             console.error('❌ Error updating item ready status:', error);
             Alert.alert('Error', 'Failed to update item status');
@@ -504,190 +353,106 @@ export default function OrderStatusScreen() {
     };
 
     // ============================================================
-    // ✅ UPDATED: cancelItem() with packageInventory revert
+    // ✅ cancelItem — direct Firebase write + packageInventory revert
     // ============================================================
     const cancelItem = async (orderId: string, itemIndex: number) => {
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
+            const order = orders.find(o => o.orderId === orderId);
+            if (!order || !order.firebaseId) {
+                Alert.alert('Error', 'Order not found in Firebase');
+                return;
+            }
 
-            // Find the item BEFORE toggling, so we know the transition direction
-            const orderSnapshot = orders.find(o => o.orderId === orderId);
-            const itemBefore = orderSnapshot?.items[itemIndex];
-            const willBeCancelled = !itemBefore?.cancelled;   // if true → we are cancelling
+            const itemBefore = order.items[itemIndex];
+            const willBeCancelled = !itemBefore?.cancelled;
             const itemName = itemBefore?.name || '';
             const itemQty = itemBefore?.quantity || 0;
 
             console.log('🔄 Cancelling item:', orderId, itemIndex, '→ willBeCancelled:', willBeCancelled);
 
-            setOrders(prevOrders => {
-                return prevOrders.map(order => {
-                    if (order.orderId === orderId) {
-                        const updatedItems = [...order.items];
-                        const isCurrentlyCancelled = updatedItems[itemIndex].cancelled;
-                        updatedItems[itemIndex] = {
-                            ...updatedItems[itemIndex],
-                            cancelled: !isCurrentlyCancelled
-                        };
-                        const activeItems = updatedItems.filter(item => !item.cancelled);
-                        const newSubtotal = activeItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-                        const allItemsReady = updatedItems.every(item => item.ready || item.cancelled);
-                        return {
-                            ...order,
-                            items: updatedItems,
-                            subtotal: newSubtotal,
-                            total: newSubtotal,
-                            allItemsReady
-                        };
-                    }
-                    return order;
-                });
-            });
+            const updatedItems = [...order.items];
+            updatedItems[itemIndex] = {
+                ...updatedItems[itemIndex],
+                cancelled: !updatedItems[itemIndex].cancelled
+            };
+            const activeItems = updatedItems.filter(item => !item.cancelled);
+            const newSubtotal = activeItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+            const allItemsReady = updatedItems.every(item => item.ready || item.cancelled);
 
+            // Optimistic UI update
+            setOrders(prevOrders =>
+                prevOrders.map(o =>
+                    o.orderId === orderId
+                        ? { ...o, items: updatedItems, subtotal: newSubtotal, total: newSubtotal, allItemsReady }
+                        : o
+                )
+            );
             if (selectedOrder && selectedOrder.orderId === orderId) {
-                setSelectedOrder(prev => {
-                    if (!prev) return null;
-                    const updatedItems = [...prev.items];
-                    const isCurrentlyCancelled = updatedItems[itemIndex].cancelled;
-                    updatedItems[itemIndex] = {
-                        ...updatedItems[itemIndex],
-                        cancelled: !isCurrentlyCancelled
-                    };
-                    const activeItems = updatedItems.filter(item => !item.cancelled);
-                    const newSubtotal = activeItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-                    const allItemsReady = updatedItems.every(item => item.ready || item.cancelled);
-                    return {
-                        ...prev,
-                        items: updatedItems,
-                        subtotal: newSubtotal,
-                        total: newSubtotal,
-                        allItemsReady
-                    };
-                });
-            }
-
-            const pendingReceipts = await syncService.getItem('pendingReceipts');
-            const localOrders: OrderData[] = pendingReceipts ? JSON.parse(pendingReceipts) : [];
-
-            const updatedLocalOrders = localOrders.map(order => {
-                if (order.orderId === orderId) {
-                    const updatedItems = [...order.items];
-                    const isCurrentlyCancelled = updatedItems[itemIndex].cancelled;
-                    updatedItems[itemIndex] = {
-                        ...updatedItems[itemIndex],
-                        cancelled: !isCurrentlyCancelled
-                    };
-                    const activeItems = updatedItems.filter(item => !item.cancelled);
-                    const newSubtotal = activeItems.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-                    const allItemsReady = updatedItems.every(item => item.ready || item.cancelled);
-                    return {
-                        ...order,
-                        items: updatedItems,
-                        subtotal: newSubtotal,
-                        total: newSubtotal,
-                        allItemsReady
-                    };
-                }
-                return order;
-            });
-
-            await syncService.setItem('pendingReceipts', JSON.stringify(updatedLocalOrders));
-
-            if (connectionMode === 'online') {
-                const orderToUpdate = orders.find(order => order.orderId === orderId);
-                if (orderToUpdate && orderToUpdate.firebaseId) {
-                    const orderDoc = doc(db, 'orders', orderToUpdate.firebaseId);
-                    const currentOrder = updatedLocalOrders.find(order => order.orderId === orderId);
-                    if (currentOrder) {
-                        const itemsForFirebase = currentOrder.items.filter(item => !item.cancelled);
-                        await updateDoc(orderDoc, {
-                            items: itemsForFirebase,
-                            subtotal: currentOrder.subtotal,
-                            total: currentOrder.total,
-                            allItemsReady: currentOrder.allItemsReady,
-                            updated_at: new Date().toISOString()
-                        });
-                    }
-                }
-            }
-
-            // ✅ NEW: Only revert stock when transitioning TO cancelled (not when un-cancelling)
-            if (willBeCancelled && itemName && itemQty > 0) {
-                console.log(`📦 Reverting packageInventory stock for ${itemName} x${itemQty}`);
-                await revertPackageInventoryStocks(
-                    [{ name: itemName, quantity: itemQty }],
-                    connectionMode
+                setSelectedOrder(prev =>
+                    prev
+                        ? { ...prev, items: updatedItems, subtotal: newSubtotal, total: newSubtotal, allItemsReady }
+                        : null
                 );
             }
 
+            // ✅ Write to Firebase — only active items are persisted
+            const itemsForFirebase = updatedItems.filter(item => !item.cancelled);
+            const orderDoc = doc(db, 'orders', order.firebaseId);
+            await updateDoc(orderDoc, {
+                items: itemsForFirebase,
+                subtotal: newSubtotal,
+                total: newSubtotal,
+                allItemsReady,
+                updated_at: new Date().toISOString()
+            });
+
+            // ✅ Revert stock only when transitioning TO cancelled
+            if (willBeCancelled && itemName && itemQty > 0) {
+                console.log(`📦 Reverting packageInventory stock for ${itemName} x${itemQty}`);
+                await revertPackageInventoryStocks([{ name: itemName, quantity: itemQty }]);
+            }
         } catch (error) {
             console.error('❌ Error cancelling item:', error);
             Alert.alert('Error', 'Failed to cancel item');
         }
     };
 
+    // ============================================================
+    // ✅ markAllItemsReady — direct Firebase write
+    // ============================================================
     const markAllItemsReady = async (orderId: string) => {
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
+            const order = orders.find(o => o.orderId === orderId);
+            if (!order || !order.firebaseId) {
+                Alert.alert('Error', 'Order not found in Firebase');
+                return;
+            }
 
-            setOrders(prevOrders => {
-                return prevOrders.map(order => {
-                    if (order.orderId === orderId) {
-                        const updatedItems = order.items.map(item => ({
-                            ...item,
-                            ready: !item.cancelled
-                        }));
-                        return { ...order, items: updatedItems, allItemsReady: true };
-                    }
-                    return order;
-                });
-            });
+            const updatedItems = order.items.map(item => ({
+                ...item,
+                ready: !item.cancelled
+            }));
 
+            setOrders(prevOrders =>
+                prevOrders.map(o =>
+                    o.orderId === orderId
+                        ? { ...o, items: updatedItems, allItemsReady: true }
+                        : o
+                )
+            );
             if (selectedOrder && selectedOrder.orderId === orderId) {
-                setSelectedOrder(prev => {
-                    if (!prev) return null;
-                    const updatedItems = prev.items.map(item => ({
-                        ...item,
-                        ready: !item.cancelled
-                    }));
-                    return { ...prev, items: updatedItems, allItemsReady: true };
-                });
+                setSelectedOrder(prev =>
+                    prev ? { ...prev, items: updatedItems, allItemsReady: true } : null
+                );
             }
 
-            const pendingReceipts = await syncService.getItem('pendingReceipts');
-            const localOrders: OrderData[] = pendingReceipts ? JSON.parse(pendingReceipts) : [];
-
-            const updatedLocalOrders = localOrders.map(order => {
-                if (order.orderId === orderId) {
-                    const updatedItems = order.items.map(item => ({
-                        ...item,
-                        ready: !item.cancelled
-                    }));
-                    return { ...order, items: updatedItems, allItemsReady: true };
-                }
-                return order;
+            const itemsForFirebase = updatedItems.filter(item => !item.cancelled);
+            const orderDoc = doc(db, 'orders', order.firebaseId);
+            await updateDoc(orderDoc, {
+                items: itemsForFirebase,
+                allItemsReady: true,
+                updated_at: new Date().toISOString()
             });
-
-            await syncService.setItem('pendingReceipts', JSON.stringify(updatedLocalOrders));
-
-            if (connectionMode === 'online') {
-                const orderToUpdate = orders.find(order => order.orderId === orderId);
-                if (orderToUpdate && orderToUpdate.firebaseId) {
-                    const orderDoc = doc(db, 'orders', orderToUpdate.firebaseId);
-                    const currentOrder = updatedLocalOrders.find(order => order.orderId === orderId);
-                    if (currentOrder) {
-                        const itemsForFirebase = currentOrder.items.filter(item => !item.cancelled);
-                        await updateDoc(orderDoc, {
-                            items: itemsForFirebase,
-                            subtotal: currentOrder.subtotal,
-                            total: currentOrder.total,
-                            allItemsReady: true,
-                            updated_at: new Date().toISOString()
-                        });
-                    }
-                }
-            }
 
             Alert.alert('Success', 'All active items marked as ready!');
         } catch (error) {
@@ -697,61 +462,46 @@ export default function OrderStatusScreen() {
     };
 
     // ============================================================
-    // ✅ UPDATED: updateOrderStatus() with revert if all items cancelled
+    // ✅ updateOrderStatus — direct Firebase write + revert if all cancelled
     // ============================================================
     const updateOrderStatus = async (orderId: string, newStatus: 'paid' | 'cancelled') => {
         try {
             setIsProcessing(true);
 
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
+            const order = orders.find(o => o.orderId === orderId);
+            if (!order || !order.firebaseId) {
+                Alert.alert('Error', 'Order not found in Firebase');
+                return;
+            }
 
-            const order = orders.find(order => order.orderId === orderId);
-            const allItemsCancelled = order && order.items.every(item => item.cancelled);
+            const allItemsCancelled = order.items.every(item => item.cancelled);
             const finalStatus = allItemsCancelled ? 'cancelled' : newStatus;
 
             // If order is being cancelled, revert all active items first
-            if (finalStatus === 'cancelled' && order) {
+            if (finalStatus === 'cancelled') {
                 const activeItems = order.items.filter(item => !item.cancelled);
                 if (activeItems.length > 0) {
                     console.log('📦 Order fully cancelled — reverting package inventory for active items...');
                     await revertPackageInventoryStocks(
-                        activeItems.map(i => ({ name: i.name, quantity: i.quantity })),
-                        connectionMode
+                        activeItems.map(i => ({ name: i.name, quantity: i.quantity }))
                     );
                 }
             }
 
-            const pendingReceipts = await syncService.getItem('pendingReceipts');
-            const localOrders: OrderData[] = pendingReceipts ? JSON.parse(pendingReceipts) : [];
-            const updatedLocalOrders = localOrders.map(o =>
-                o.orderId === orderId ? { ...o, status: finalStatus } : o
-            );
-            await syncService.setItem('pendingReceipts', JSON.stringify(updatedLocalOrders));
+            const orderDoc = doc(db, 'orders', order.firebaseId);
+            const itemsForFirebase = order.items.filter(item => !item.cancelled);
+            await updateDoc(orderDoc, {
+                status: finalStatus,
+                items: itemsForFirebase,
+                subtotal: order.subtotal,
+                total: order.total,
+                updated_at: new Date().toISOString()
+            });
 
-            if (connectionMode === 'online') {
-                const orderToUpdate = orders.find(order => order.orderId === orderId);
-                if (orderToUpdate && orderToUpdate.firebaseId) {
-                    const orderDoc = doc(db, 'orders', orderToUpdate.firebaseId);
-                    const currentOrder = updatedLocalOrders.find(order => order.orderId === orderId);
-                    if (currentOrder) {
-                        const itemsForFirebase = currentOrder.items.filter(item => !item.cancelled);
-                        await updateDoc(orderDoc, {
-                            status: finalStatus,
-                            items: itemsForFirebase,
-                            subtotal: currentOrder.subtotal,
-                            total: currentOrder.total,
-                            updated_at: new Date().toISOString()
-                        });
-                    }
-                }
-            }
-
-            setOrders(prev => prev.filter(order => order.orderId !== orderId));
+            setOrders(prev => prev.filter(o => o.orderId !== orderId));
             Alert.alert('Success', `Order marked as ${finalStatus}`);
             setShowActionModal(false);
             setSelectedOrder(null);
-
         } catch (error) {
             console.error('❌ Error updating order:', error);
             Alert.alert('Error', 'Failed to update order status');
@@ -1114,7 +864,7 @@ export default function OrderStatusScreen() {
                                                     style={[
                                                         styles.progressBar,
                                                         {
-                                                            width: `${(getReadyItemsCount(selectedOrder.items) / getActiveItemsCount(selectedOrder.items)) * 100}%`
+                                                            width: `${getActiveItemsCount(selectedOrder.items) > 0 ? (getReadyItemsCount(selectedOrder.items) / getActiveItemsCount(selectedOrder.items)) * 100 : 0}%`
                                                         }
                                                     ]}
                                                 />
@@ -1188,7 +938,7 @@ export default function OrderStatusScreen() {
                                         </ScrollView>
                                     </ThemedView>
 
-                                    {/* ✅ UPDATED: SUBTOTAL, PAYMENT INFO, & CHANGE */}
+                                    {/* ✅ SUBTOTAL, PAYMENT INFO, & CHANGE */}
                                     <ThemedView style={styles.paymentDetailsSection}>
                                         <ThemedView style={styles.paymentDetailRow}>
                                             <ThemedText style={styles.paymentDetailLabel}>SUB TOTAL:</ThemedText>
@@ -1540,7 +1290,6 @@ const styles = StyleSheet.create({
         textDecorationLine: 'line-through',
         color: '#DC2626', fontStyle: 'italic',
     },
-    // ✅ NEW STYLES FOR PAYMENT DETAILS
     paymentDetailsSection: {
         backgroundColor: '#F5E6D3',
         borderRadius: 8,
@@ -1560,7 +1309,6 @@ const styles = StyleSheet.create({
         fontSize: 14,
         fontWeight: '600',
         color: '#874E3B',
-
     },
     paymentDetailValue: {
         fontSize: 14,
@@ -1579,7 +1327,6 @@ const styles = StyleSheet.create({
         fontWeight: 'bold',
         color: '#874E3B',
     },
-    // END PAYMENT STYLES
     totalSectionModal: {
         flexDirection: 'row', justifyContent: 'space-between',
         alignItems: 'center', paddingVertical: 16,

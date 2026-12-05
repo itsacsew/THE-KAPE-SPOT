@@ -19,8 +19,6 @@ import { ThemedView } from '@/components/themed-view';
 import { Feather } from "@expo/vector-icons";
 import Navbar from '@/components/Navbar';
 import { router } from 'expo-router';
-import { NetworkScanner } from '@/lib/network-scanner';
-import { OfflineSyncService } from '@/lib/offline-sync';
 import * as NavigationBar from 'expo-navigation-bar';
 import { useFocusEffect } from '@react-navigation/native';
 import React from 'react';
@@ -28,9 +26,7 @@ import {
     getFirestore,
     collection,
     addDoc,
-    getDocs,
-    doc,
-    updateDoc
+    getDocs
 } from 'firebase/firestore';
 import { app } from '@/lib/firebase-config';
 
@@ -44,7 +40,6 @@ interface Cup {
     name: string;
     size?: string;
     stocks: number;
-    isOffline?: boolean;
     firebaseId?: string;
 }
 
@@ -90,7 +85,6 @@ const validateImage = (uri: string): boolean => {
 export default function AddItemScreen() {
     const [loading, setLoading] = useState(false);
     const [categories, setCategories] = useState<Category[]>([]);
-    const [isOnlineMode, setIsOnlineMode] = useState<boolean>(false);
     const [cups, setCups] = useState<Cup[]>([]);
     const [showCategoryDropdown, setShowCategoryDropdown] = useState(false);
 
@@ -122,12 +116,8 @@ export default function AddItemScreen() {
     // Function to hide ALL navigation bars (status bar + navigation bar)
     const hideAllBars = async () => {
         try {
-            // Hide status bar (top bar with time, battery, etc.)
             StatusBar.setHidden(true);
-
-            // Hide navigation bar (bottom bar with home, back, etc.)
             await NavigationBar.setVisibilityAsync('hidden');
-
         } catch (error) {
             console.log('❌ Error hiding bars:', error);
         }
@@ -136,12 +126,8 @@ export default function AddItemScreen() {
     // Function to restore ALL navigation bars
     const restoreAllBars = async () => {
         try {
-            // Restore status bar
             StatusBar.setHidden(false);
-
-            // Restore navigation bar
             await NavigationBar.setVisibilityAsync('visible');
-
             console.log('🔓 All bars restored');
         } catch (error) {
             console.log('❌ Error restoring bars:', error);
@@ -152,60 +138,19 @@ export default function AddItemScreen() {
     useEffect(() => {
         hideAllBars();
 
-        // Add interval to constantly check and hide bars (backup)
         const barCheckInterval = setInterval(() => {
             hideAllBars();
-        }, 1500); // Check every 1.5 seconds
+        }, 1500);
 
-        // Restore when component unmounts
         return () => {
             clearInterval(barCheckInterval);
             restoreAllBars();
         };
     }, []);
 
-    // Function to get connection mode
-    const getConnectionMode = async (): Promise<'online' | 'offline'> => {
-        try {
-            const mode = await NetworkScanner.getApiBaseUrl();
-            const isOnline = mode === 'online';
-            setIsOnlineMode(isOnline);
-            return mode;
-        } catch (error) {
-            console.log('❌ Error checking connection mode:', error);
-            setIsOnlineMode(false);
-            return 'offline';
-        }
-    };
-
     // Load categories from Firebase
     const loadCategories = async () => {
         try {
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'offline') {
-                console.log('📱 Using offline categories');
-                // Set demo categories from local storage
-                const syncService = OfflineSyncService.getInstance();
-                const localCategories = await syncService.getLocalCategories();
-
-                if (localCategories.length > 0) {
-                    setCategories(localCategories);
-                } else {
-                    // Fallback demo categories
-                    setCategories([
-                        { id: '1', name: 'Fast Food' },
-                        { id: '2', name: 'Pizza' },
-                        { id: '3', name: 'Pasta' },
-                        { id: '4', name: 'Sandwich' },
-                        { id: '5', name: 'Beverages' },
-                        { id: '6', name: 'Dessert' },
-                        { id: '7', name: 'Main Course' },
-                    ]);
-                }
-                return;
-            }
-
             console.log('🔥 Fetching categories from Firebase...');
             const categoriesCollection = collection(db, 'categories');
             const categoriesSnapshot = await getDocs(categoriesCollection);
@@ -224,16 +169,36 @@ export default function AddItemScreen() {
 
         } catch (error) {
             console.error('❌ Error loading categories:', error);
-            // Fallback to demo categories
-            setCategories([
-                { id: '1', name: 'Fast Food' },
-                { id: '2', name: 'Pizza' },
-                { id: '3', name: 'Pasta' },
-                { id: '4', name: 'Sandwich' },
-                { id: '5', name: 'Beverages' },
-                { id: '6', name: 'Dessert' },
-                { id: '7', name: 'Main Course' },
-            ]);
+            setCategories([]);
+            Alert.alert('Error', 'Failed to load categories from Firebase. Please check your internet connection.');
+        }
+    };
+
+    // Load cups from Firebase
+    const loadCups = async () => {
+        try {
+            console.log('🔥 Loading cups from Firebase...');
+            const cupsCollection = collection(db, 'cups');
+            const cupsSnapshot = await getDocs(cupsCollection);
+
+            const firebaseCups: Cup[] = cupsSnapshot.docs.map(doc => {
+                const data = doc.data();
+                return {
+                    id: doc.id,
+                    name: data.name || '',
+                    size: data.size || '',
+                    stocks: data.stocks || 0,
+                    firebaseId: doc.id
+                };
+            });
+
+            setCups(firebaseCups);
+            console.log('✅ Loaded cups from Firebase:', firebaseCups.length, 'cups');
+
+        } catch (error) {
+            console.error('❌ Error loading cups:', error);
+            setCups([]);
+            Alert.alert('Error', 'Failed to load cups from Firebase. Please check your internet connection.');
         }
     };
 
@@ -265,7 +230,6 @@ export default function AddItemScreen() {
         try {
             console.log('🔄 Processing selected image...');
 
-            // Validate image format
             if (!validateImage(uri)) {
                 Alert.alert(
                     'Invalid Image Format',
@@ -274,15 +238,13 @@ export default function AddItemScreen() {
                 return false;
             }
 
-            // Convert to base64
             const base64 = await convertImageToBase64(uri);
             if (!base64) {
                 Alert.alert('Error', 'Failed to process image. Please try another image.');
                 return false;
             }
 
-            // Check if base64 string is too large (Firestore has 1MB limit per document)
-            if (base64.length > 900000) { // ~900KB limit for safety
+            if (base64.length > 900000) {
                 Alert.alert(
                     'Image Too Large',
                     'The selected image is too large. Please choose a smaller image (under 900KB).'
@@ -306,7 +268,6 @@ export default function AddItemScreen() {
     const handleInputFocus = (inputName: string, yOffset: number = 0) => {
         hideAllBars();
 
-        // Scroll to make the input visible
         setTimeout(() => {
             scrollViewRef.current?.scrollTo({
                 y: yOffset,
@@ -319,38 +280,26 @@ export default function AddItemScreen() {
     const handleCapture = async () => {
         try {
             console.log('📸 Opening camera...');
-
-            // Hide bars before opening camera
             hideAllBars();
 
             const result = await ImagePicker.launchCameraAsync({
                 mediaTypes: ImagePicker.MediaTypeOptions.Images,
                 allowsEditing: true,
                 aspect: [4, 3],
-                quality: 0.6, // Reduced quality to keep file size smaller
-                base64: false // We'll convert manually to control quality
+                quality: 0.6,
+                base64: false
             });
 
             console.log('📷 Camera result:', result);
 
-            // Hide ALL navigation bars again after camera closes with multiple delays
-            setTimeout(() => {
-                hideAllBars();
-            }, 100);
-
-            setTimeout(() => {
-                hideAllBars();
-            }, 500);
-
-            setTimeout(() => {
-                hideAllBars();
-            }, 1000);
+            setTimeout(() => { hideAllBars(); }, 100);
+            setTimeout(() => { hideAllBars(); }, 500);
+            setTimeout(() => { hideAllBars(); }, 1000);
 
             if (result && !result.canceled && result.assets && result.assets.length > 0) {
                 const selectedImage = result.assets[0];
                 console.log('✅ Image captured:', selectedImage.uri);
 
-                // Process the image
                 const success = await processSelectedImage(selectedImage.uri);
                 if (!success) {
                     setImageUri(null);
@@ -364,8 +313,6 @@ export default function AddItemScreen() {
         } catch (error) {
             console.error('❌ Camera error:', error);
             Alert.alert('Error', 'Failed to capture image');
-
-            // Ensure bars are hidden even on error
             hideAllBars();
         }
     };
@@ -374,38 +321,26 @@ export default function AddItemScreen() {
     const handleImport = async () => {
         try {
             console.log('🖼️ Opening image library...');
-
-            // Hide bars before opening image picker
             hideAllBars();
 
             const result = await ImagePicker.launchImageLibraryAsync({
                 mediaTypes: ImagePicker.MediaTypeOptions.Images,
                 allowsEditing: true,
                 aspect: [4, 3],
-                quality: 0.6, // Reduced quality to keep file size smaller
-                base64: false // We'll convert manually to control quality
+                quality: 0.6,
+                base64: false
             });
 
             console.log('📚 Image library result:', result);
 
-            // Hide ALL navigation bars again after image picker closes with multiple delays
-            setTimeout(() => {
-                hideAllBars();
-            }, 100);
-
-            setTimeout(() => {
-                hideAllBars();
-            }, 500);
-
-            setTimeout(() => {
-                hideAllBars();
-            }, 1000);
+            setTimeout(() => { hideAllBars(); }, 100);
+            setTimeout(() => { hideAllBars(); }, 500);
+            setTimeout(() => { hideAllBars(); }, 1000);
 
             if (result && !result.canceled && result.assets && result.assets.length > 0) {
                 const selectedImage = result.assets[0];
                 console.log('✅ Image selected:', selectedImage.uri);
 
-                // Process the image
                 const success = await processSelectedImage(selectedImage.uri);
                 if (!success) {
                     setImageUri(null);
@@ -419,15 +354,13 @@ export default function AddItemScreen() {
         } catch (error) {
             console.error('❌ Image library error:', error);
             Alert.alert('Error', 'Failed to import image');
-
-            // Ensure bars are hidden even on error
             hideAllBars();
         }
     };
 
     // Save item to Firebase Firestore with image as base64
     const handleSaveItem = async () => {
-        hideAllBars(); // Ensure ALL bars are hidden when saving
+        hideAllBars();
 
         // Validation
         if (!newItem.name || !newItem.code || !newItem.price || !newItem.category) {
@@ -442,9 +375,6 @@ export default function AddItemScreen() {
 
         setLoading(true);
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
             const itemData: any = {
                 name: newItem.name,
                 code: newItem.code,
@@ -459,152 +389,40 @@ export default function AddItemScreen() {
                 updated_at: new Date().toISOString()
             };
 
-            // Add image base64 if exists
             if (imageBase64) {
                 itemData.image_base64 = imageBase64;
                 itemData.has_image = true;
                 console.log('🖼️ Adding base64 image to item data, length:', imageBase64.length);
             }
 
-            console.log('🚀 Starting item save process...');
-            console.log('🌐 Current Mode:', connectionMode === 'offline' ? 'OFFLINE' : 'ONLINE');
+            console.log('🚀 Saving item to Firebase...');
 
-            if (connectionMode === 'online') {
-                console.log('🔥 ONLINE MODE: Saving to Firebase first...');
+            // Save directly to Firebase
+            const docRef = await addDoc(collection(db, 'items'), itemData);
 
-                try {
-                    // STEP 1: SAVE TO FIREBASE FIRST
-                    const docRef = await addDoc(collection(db, 'items'), itemData);
-                    const firebaseId = docRef.id;
-
-                    console.log('✅ Step 1 COMPLETE: Saved to FIREBASE successfully:', {
-                        firebaseId: firebaseId,
-                        name: itemData.name
-                    });
-
-                    // STEP 2: THEN SAVE TO LOCAL STORAGE WITH FIREBASE INFO
-                    console.log('💾 Step 2: Saving to LOCAL storage with Firebase info...');
-                    const itemWithFirebaseId = {
-                        ...itemData,
-                        id: firebaseId,
-                        firebaseId: firebaseId,
-                        isOffline: false
-                    };
-
-                    const localResult = await syncService.saveItem(itemWithFirebaseId, true);
-
-                    if (localResult.success) {
-                        console.log('✅ Step 2 COMPLETE: Saved to LOCAL storage with Firebase ID');
-
-                        Alert.alert('Success', 'Item saved to Firebase and local backup!', [
-                            {
-                                text: 'OK',
-                                onPress: () => {
-                                    router.back();
-                                    router.replace('/items');
-                                }
-                            }
-                        ]);
-                    } else {
-                        console.log('⚠️ Firebase saved but local backup failed');
-                        Alert.alert('Success', 'Item saved to Firebase!', [
-                            {
-                                text: 'OK',
-                                onPress: () => {
-                                    router.back();
-                                    router.replace('/items');
-                                }
-                            }
-                        ]);
-                    }
-
-                } catch (firebaseError) {
-                    console.error('❌ Firebase save error:', firebaseError);
-
-                    // Firebase failed, save to local storage only
-                    console.log('💾 Fallback: Saving to LOCAL storage only...');
-                    const localResult = await syncService.saveItem(itemData, false);
-
-                    if (localResult.success) {
-                        Alert.alert('Saved Locally', 'Item saved to local storage. Firebase sync will be retried later.', [
-                            {
-                                text: 'OK',
-                                onPress: () => {
-                                    router.back();
-                                    router.replace('/items');
-                                }
-                            }
-                        ]);
-                    } else {
-                        Alert.alert('Error', 'Failed to save item. Please try again.');
-                    }
-                }
-            } else {
-                // OFFLINE MODE - Save to local storage only
-                console.log('📱 OFFLINE MODE: Saving to LOCAL storage only...');
-                const localResult = await syncService.saveItem(itemData, false);
-
-                if (localResult.success) {
-                    Alert.alert('Success (Offline)', 'Item saved to local storage. Will sync when online.', [
-                        {
-                            text: 'OK',
-                            onPress: () => {
-                                router.back();
-                                router.replace('/items');
-                            }
-                        }
-                    ]);
-                } else {
-                    Alert.alert('Error', 'Failed to save item to local storage. Please try again.');
-                }
-            }
-
-        } catch (error) {
-            console.error('❌ Unexpected error saving item:', error);
-            Alert.alert('Error', 'An unexpected error occurred. Please try again.');
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const loadCups = async () => {
-        try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'offline') {
-                console.log('📱 Loading cups from local storage (OFFLINE)...');
-                const storedCups = await syncService.getCups();
-                setCups(storedCups);
-                console.log('✅ Loaded cups from local storage:', storedCups.length, 'cups');
-                return;
-            }
-
-            console.log('🔥 Loading cups from Firebase (ONLINE)...');
-            const cupsCollection = collection(db, 'cups');
-            const cupsSnapshot = await getDocs(cupsCollection);
-
-            const firebaseCups: Cup[] = cupsSnapshot.docs.map(doc => {
-                const data = doc.data();
-                return {
-                    id: doc.id,
-                    name: data.name || '',
-                    size: data.size || '',
-                    stocks: data.stocks || 0,
-                    isOffline: false,
-                    firebaseId: doc.id
-                };
+            console.log('✅ Item saved to FIREBASE successfully:', {
+                firebaseId: docRef.id,
+                name: itemData.name
             });
 
-            setCups(firebaseCups);
-            console.log('✅ Loaded cups from Firebase:', firebaseCups.length, 'cups');
+            Alert.alert('Success', 'Item saved to Firebase successfully!', [
+                {
+                    text: 'OK',
+                    onPress: () => {
+                        router.back();
+                        router.replace('/items');
+                    }
+                }
+            ]);
 
         } catch (error) {
-            console.error('❌ Error loading cups:', error);
-            // Fallback to local storage
-            const syncService = OfflineSyncService.getInstance();
-            const storedCups = await syncService.getCups();
-            setCups(storedCups);
+            console.error('❌ Firebase save error:', error);
+            Alert.alert(
+                'Error',
+                'Failed to save item to Firebase. Please check your internet connection and try again.'
+            );
+        } finally {
+            setLoading(false);
         }
     };
 
@@ -625,19 +443,9 @@ export default function AddItemScreen() {
         router.replace('/items');
     };
 
-    // Add this function to refresh cups list
+    // Refresh cups list from Firebase
     const refreshCups = async () => {
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'offline') {
-                console.log('📱 Refreshing cups from local storage...');
-                const storedCups = await syncService.getCups();
-                setCups(storedCups);
-                return;
-            }
-
             console.log('🔥 Refreshing cups from Firebase...');
             const cupsCollection = collection(db, 'cups');
             const cupsSnapshot = await getDocs(cupsCollection);
@@ -649,31 +457,17 @@ export default function AddItemScreen() {
                     name: data.name || '',
                     size: data.size || '',
                     stocks: data.stocks || 0,
-                    isOffline: false,
                     firebaseId: doc.id
                 };
             });
 
             setCups(firebaseCups);
 
-            // Also update local storage for offline use
-            await syncService.saveCups(firebaseCups);
-
         } catch (error) {
             console.error('❌ Error refreshing cups:', error);
-            // Fallback to local storage
-            const syncService = OfflineSyncService.getInstance();
-            const storedCups = await syncService.getCups();
-            setCups(storedCups);
+            // Do not fall back to local storage — just keep current state
         }
     };
-
-    // Update useEffect to include focus listener for real-time updates
-    useEffect(() => {
-        loadCategories();
-        loadCups();
-        requestPermissions();
-    }, []);
 
     // Add focus effect to refresh cups when screen comes into focus
     useFocusEffect(
@@ -691,10 +485,8 @@ export default function AddItemScreen() {
 
     return (
         <ThemedView style={styles.container}>
-            {/* Navbar Component */}
             <Navbar activeNav="items" />
 
-            {/* Main Content */}
             <ImageBackground
                 source={require('@/assets/images/kape1.png')}
                 style={styles.backgroundImage}
@@ -734,7 +526,6 @@ export default function AddItemScreen() {
                         contentContainerStyle={styles.scrollContent}
                     >
                         <ThemedView style={styles.formContent}>
-                            {/* Single Column Layout - Item Details Only */}
                             <ThemedView style={styles.formSection}>
                                 <ThemedText style={styles.sectionHeader}>Item Details</ThemedText>
 
@@ -742,7 +533,6 @@ export default function AddItemScreen() {
                                 <ThemedView style={styles.formGroup}>
                                     <ThemedText style={styles.label}>Cup Type *</ThemedText>
 
-                                    {/* Cup Selection */}
                                     <ThemedView style={styles.cupSelectionContainer}>
                                         {cups.length > 0 ? (
                                             <ScrollView
@@ -761,7 +551,6 @@ export default function AddItemScreen() {
                                                             setNewItem(prev => ({
                                                                 ...prev,
                                                                 cupName: cup.name,
-                                                                // Auto-fill item name with cup name if empty
                                                                 name: prev.name === '' ? `${cup.name} ${prev.code || ''}`.trim() : prev.name
                                                             }));
                                                             console.log('🥤 Selected cup:', cup.name, 'Stocks:', cup.stocks);
@@ -796,7 +585,6 @@ export default function AddItemScreen() {
                                         )}
                                     </ThemedView>
 
-                                    {/* Show selected cup info */}
                                     {newItem.cupName && (
                                         <ThemedView style={styles.selectedCupInfo}>
                                             <ThemedText style={styles.selectedCupText}>
@@ -880,7 +668,6 @@ export default function AddItemScreen() {
                                         <Feather name="chevron-down" size={20} color="#874E3B" />
                                     </TouchableOpacity>
 
-                                    {/* Category Dropdown Modal */}
                                     <Modal
                                         visible={showCategoryDropdown}
                                         transparent={true}
@@ -893,7 +680,6 @@ export default function AddItemScreen() {
                                             onPress={() => setShowCategoryDropdown(false)}
                                         >
                                             <ThemedView style={styles.dropdownContainer}>
-                                                {/* Header with Close Button (X) */}
                                                 <ThemedView style={styles.dropdownHeader}>
                                                     <ThemedText style={styles.dropdownTitle}>Select Category</ThemedText>
                                                     <TouchableOpacity
@@ -949,7 +735,7 @@ export default function AddItemScreen() {
                                     />
                                 </ThemedView>
 
-                                {/* IMAGE UPLOAD SECTION - MOVED TO BOTTOM */}
+                                {/* IMAGE UPLOAD SECTION */}
                                 <ThemedView style={styles.imageSection}>
                                     <ThemedText style={styles.sectionHeader}>Upload Image</ThemedText>
                                     <ThemedView style={styles.imageUploadArea}>
@@ -1136,7 +922,6 @@ const styles = StyleSheet.create({
         fontSize: 14,
         color: '#5A3921',
     },
-    // Category Dropdown Styles
     categoryDropdown: {
         backgroundColor: '#FFFFFF',
         borderWidth: 1,
@@ -1259,41 +1044,6 @@ const styles = StyleSheet.create({
     imageUploadArea: {
         alignItems: 'center',
         backgroundColor: 'transparent'
-    },
-    cupSuggestions: {
-        marginTop: 8,
-    },
-    suggestionTitle: {
-        fontSize: 12,
-        color: '#874E3B',
-        marginBottom: 6,
-        fontWeight: '500',
-    },
-    suggestionContainer: {
-        flexDirection: 'row',
-    },
-    suggestionChip: {
-        backgroundColor: '#F5E6D3',
-        paddingHorizontal: 12,
-        paddingVertical: 6,
-        borderRadius: 16,
-        marginRight: 8,
-        marginBottom: 4,
-        borderWidth: 1,
-        borderColor: '#854442',
-        flexDirection: 'row',
-        alignItems: 'center',
-    },
-    suggestionText: {
-        fontSize: 12,
-        color: '#874E3B',
-        fontWeight: '500',
-    },
-    suggestionSize: {
-        fontSize: 10,
-        color: '#874E3B',
-        marginLeft: 4,
-        opacity: 0.8,
     },
     imagePlaceholder: {
         width: 150,

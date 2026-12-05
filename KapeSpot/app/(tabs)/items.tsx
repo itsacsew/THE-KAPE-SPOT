@@ -6,10 +6,8 @@ import { ThemedView } from '@/components/themed-view';
 import { Feather } from "@expo/vector-icons";
 import Navbar from '@/components/Navbar';
 import { router, useLocalSearchParams } from 'expo-router';
-import { NetworkScanner } from '@/lib/network-scanner';
 import { useFocusEffect } from '@react-navigation/native';
 import React from 'react';
-import { OfflineSyncService } from '@/lib/offline-sync';
 import {
     getFirestore,
     collection,
@@ -19,8 +17,7 @@ import {
     deleteDoc,
     doc,
     query,
-    where,
-    orderBy
+    where
 } from 'firebase/firestore';
 import { app } from '@/lib/firebase-config';
 import BleManager from 'react-native-ble-manager';
@@ -36,7 +33,6 @@ interface MenuItem {
     status: boolean;
     description?: string;
     image?: string;
-    isOffline?: boolean;
     firebaseId?: string;
 }
 
@@ -46,7 +42,6 @@ interface Category {
     icon?: string;
     items_count: number;
     created_on: string;
-    isOffline?: boolean;
     firebaseId?: string;
 }
 
@@ -56,17 +51,7 @@ interface CupItem {
     stocks: number;
     size?: string;
     status?: boolean;
-    isOffline?: boolean;
     firebaseId?: string;
-}
-
-interface PendingItem {
-    id: string;
-    type: 'CREATE_ITEM' | 'UPDATE_ITEM' | 'DELETE_ITEM' | 'CREATE_CATEGORY' | 'UPDATE_CATEGORY' | 'DELETE_CATEGORY' | 'CREATE_CUP' | 'UPDATE_CUP' | 'DELETE_CUP';
-    data: any;
-    timestamp: number;
-    retryCount: number;
-    serverId?: string;
 }
 
 interface User {
@@ -96,7 +81,6 @@ export default function ItemsScreen() {
     const [loading, setLoading] = useState(false);
     const [cupsLoading, setCupsLoading] = useState(false);
     const [categoriesLoading, setCategoriesLoading] = useState(false);
-    const [isOnlineMode, setIsOnlineMode] = useState<boolean>(false);
     const [currentUser, setCurrentUser] = useState<User | null>(null);
     const [userRole, setUserRole] = useState<'user' | 'admin'>('user');
 
@@ -150,16 +134,34 @@ export default function ItemsScreen() {
         }
     }, [params.subMenu]);
 
-    // Load current user data
+    // Load current user data from Firebase
     useEffect(() => {
         const loadCurrentUser = async () => {
             try {
-                const syncService = OfflineSyncService.getInstance();
-                const userData = await syncService.getItem('currentUser');
-                if (userData) {
-                    const user = JSON.parse(userData);
-                    setCurrentUser(user);
-                    setUserRole(user.role || 'user');
+                // Get current user from Auth or a stored session
+                // Adjust this to your auth setup
+                const { getAuth } = await import('firebase/auth');
+                const auth = getAuth(app);
+                const firebaseUser = auth.currentUser;
+
+                if (firebaseUser) {
+                    const usersCollection = collection(db, 'users');
+                    const q = query(usersCollection, where('firebaseUID', '==', firebaseUser.uid));
+                    const querySnapshot = await getDocs(q);
+
+                    if (!querySnapshot.empty) {
+                        const userDoc = querySnapshot.docs[0];
+                        const userData = userDoc.data();
+                        const user: User = {
+                            id: userDoc.id,
+                            username: userData.username || '',
+                            role: userData.role || 'user',
+                            name: userData.name || '',
+                            firebaseUID: firebaseUser.uid
+                        };
+                        setCurrentUser(user);
+                        setUserRole(user.role);
+                    }
                 }
             } catch (error) {
                 console.error('Error loading user data:', error);
@@ -169,10 +171,11 @@ export default function ItemsScreen() {
         loadCurrentUser();
     }, []);
 
-    // Check Bluetooth connection status
+    // Check Bluetooth connection status (reads from local device storage - not offline sync)
     useEffect(() => {
         const checkBluetoothConnection = async () => {
             try {
+                const { OfflineSyncService } = await import('@/lib/offline-sync');
                 const syncService = OfflineSyncService.getInstance();
                 const bluetoothInfo = await syncService.getItem('bluetoothConnection');
 
@@ -201,47 +204,12 @@ export default function ItemsScreen() {
 
     const isAdmin = userRole === 'admin';
 
-    const getConnectionMode = async (): Promise<'online' | 'offline'> => {
-        try {
-            const mode = await NetworkScanner.getApiBaseUrl();
-            const isOnline = mode === 'online';
-            setIsOnlineMode(isOnline);
-
-            if (isOnline) {
-                setTimeout(() => {
-                    const syncService = OfflineSyncService.getInstance();
-                    syncService.trySync().catch(syncError => {
-                        console.log('📡 Immediate sync failed:', syncError);
-                    });
-                }, 1000);
-            }
-
-            return mode;
-        } catch (error) {
-            setIsOnlineMode(false);
-            return 'offline';
-        }
-    };
-
     const availableIcons = ['folder', 'coffee', 'package', 'heart', 'bookmark', 'tag', 'gift', 'rose', 'menu'];
 
-    // Load menu items
+    // Load menu items from Firebase
     const loadMenuItems = async () => {
         setLoading(true);
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'offline') {
-                const offlineItems = await syncService.getItems();
-                const items: MenuItem[] = offlineItems.map(item => ({
-                    ...item,
-                    isOffline: true
-                }));
-                setMenuItems(items);
-                return;
-            }
-
             const itemsCollection = collection(db, 'items');
             const itemsSnapshot = await getDocs(itemsCollection);
 
@@ -258,7 +226,6 @@ export default function ItemsScreen() {
                     status: data.status !== false,
                     description: data.description || '',
                     image: data.image || undefined,
-                    isOffline: false,
                     firebaseId: doc.id
                 };
             });
@@ -266,44 +233,17 @@ export default function ItemsScreen() {
             setMenuItems(firebaseItems);
         } catch (error) {
             console.error('❌ Error loading menu items:', error);
-            const syncService = OfflineSyncService.getInstance();
-            const offlineItems = await syncService.getItems();
-            const items: MenuItem[] = offlineItems.map(item => ({
-                ...item,
-                isOffline: true
-            }));
-            setMenuItems(items);
-            setIsOnlineMode(false);
+            setMenuItems([]);
+            Alert.alert('Error', 'Failed to load items from Firebase. Please check your internet connection.');
         } finally {
             setLoading(false);
         }
     };
 
-    // Load categories
+    // Load categories from Firebase
     const loadCategories = async () => {
         setCategoriesLoading(true);
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'offline') {
-                const offlineCategories = await syncService.getLocalCategories();
-                const localItems = await syncService.getItems();
-                const categoriesWithCounts: Category[] = offlineCategories.map((category: Category) => {
-                    const itemsCount = localItems.filter(item =>
-                        item.category.toLowerCase() === category.name.toLowerCase()
-                    ).length;
-                    return {
-                        ...category,
-                        items_count: itemsCount,
-                        created_on: category.created_on || 'Unknown date',
-                        isOffline: true
-                    };
-                });
-                setCategories(categoriesWithCounts);
-                return;
-            }
-
             const categoriesCollection = collection(db, 'categories');
             const categoriesSnapshot = await getDocs(categoriesCollection);
 
@@ -315,7 +255,6 @@ export default function ItemsScreen() {
                     icon: data.icon || 'folder',
                     items_count: data.items_count || 0,
                     created_on: data.created_on || data.created_at || 'Unknown date',
-                    isOffline: false,
                     firebaseId: doc.id
                 };
             });
@@ -323,50 +262,17 @@ export default function ItemsScreen() {
             setCategories(firebaseCategories);
         } catch (error) {
             console.error('❌ [CATEGORY LOAD] Error loading categories:', error);
-            const syncService = OfflineSyncService.getInstance();
-            const offlineCategories = await syncService.getLocalCategories();
-            const localItems = await syncService.getItems();
-            const categoriesWithCounts: Category[] = offlineCategories.map((category: Category) => {
-                const itemsCount = localItems.filter(item =>
-                    item.category.toLowerCase() === category.name.toLowerCase()
-                ).length;
-                return {
-                    ...category,
-                    items_count: itemsCount,
-                    created_on: category.created_on || 'Unknown date',
-                    isOffline: true
-                };
-            });
-            setCategories(categoriesWithCounts);
-            setIsOnlineMode(false);
+            setCategories([]);
+            Alert.alert('Error', 'Failed to load categories from Firebase. Please check your internet connection.');
         } finally {
             setCategoriesLoading(false);
         }
     };
 
-    // Load cups
+    // Load cups from Firebase
     const loadCups = async () => {
         setCupsLoading(true);
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'offline') {
-                const storedCups = await syncService.getCups();
-                if (storedCups.length > 0) {
-                    setCupItems(storedCups);
-                } else {
-                    const initialCups: CupItem[] = [
-                        { id: '1', name: 'Small Cup', size: '8oz', stocks: 100, status: true, isOffline: true },
-                        { id: '2', name: 'Medium Cup', size: '12oz', stocks: 100, status: true, isOffline: true },
-                        { id: '3', name: 'Large Cup', size: '16oz', stocks: 100, status: true, isOffline: true },
-                    ];
-                    await syncService.saveCups(initialCups);
-                    setCupItems(initialCups);
-                }
-                return;
-            }
-
             const cupsCollection = collection(db, 'cups');
             const cupsSnapshot = await getDocs(cupsCollection);
 
@@ -378,7 +284,6 @@ export default function ItemsScreen() {
                     size: data.size || '',
                     stocks: data.stocks || 0,
                     status: data.status !== false,
-                    isOffline: false,
                     firebaseId: doc.id
                 };
             });
@@ -386,19 +291,8 @@ export default function ItemsScreen() {
             setCupItems(firebaseCups);
         } catch (error) {
             console.error('❌ Error loading cups:', error);
-            const syncService = OfflineSyncService.getInstance();
-            const storedCups = await syncService.getCups();
-            if (storedCups.length > 0) {
-                setCupItems(storedCups);
-            } else {
-                const initialCups: CupItem[] = [
-                    { id: '1', name: 'Small Cup', size: '8oz', stocks: 100, status: true, isOffline: true },
-                    { id: '2', name: 'Medium Cup', size: '12oz', stocks: 100, status: true, isOffline: true },
-                    { id: '3', name: 'Large Cup', size: '16oz', stocks: 100, status: true, isOffline: true },
-                ];
-                setCupItems(initialCups);
-            }
-            setIsOnlineMode(false);
+            setCupItems([]);
+            Alert.alert('Error', 'Failed to load cups from Firebase. Please check your internet connection.');
         } finally {
             setCupsLoading(false);
         }
@@ -524,7 +418,7 @@ export default function ItemsScreen() {
         setCupStocks('');
     };
 
-    // Update item stocks, price, and category
+    // Update item stocks, price, and category - Firebase only
     const updateItemStocksAndPrice = async (id: string, newStocks: number, newPrice: number, newCategory: string) => {
         if (!isAdmin) {
             Alert.alert('Access Denied', 'Only administrators can update items.');
@@ -532,26 +426,7 @@ export default function ItemsScreen() {
         }
 
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
             const itemToUpdate = menuItems.find(item => item.id === id);
-            const isOfflineItem = itemToUpdate?.isOffline;
-
-            if (connectionMode === 'offline' || isOfflineItem) {
-                setMenuItems(prev => prev.map(item =>
-                    item.id === id ? { ...item, stocks: newStocks, price: newPrice, category: newCategory } : item
-                ));
-
-                const localItems = await syncService.getItems();
-                const updatedItems = localItems.map(item =>
-                    item.id === id ? { ...item, stocks: newStocks, price: newPrice, category: newCategory } : item
-                );
-                await syncService.setItem('localItems', JSON.stringify(updatedItems));
-
-                Alert.alert('Success', 'Item updated successfully in local storage');
-                return;
-            }
 
             if (itemToUpdate?.firebaseId) {
                 const itemDoc = doc(db, 'items', itemToUpdate.firebaseId);
@@ -566,12 +441,6 @@ export default function ItemsScreen() {
                     item.id === id ? { ...item, stocks: newStocks, price: newPrice, category: newCategory } : item
                 ));
 
-                const localItems = await syncService.getItems();
-                const updatedItems = localItems.map(item =>
-                    item.id === id ? { ...item, stocks: newStocks, price: newPrice, category: newCategory } : item
-                );
-                await syncService.setItem('localItems', JSON.stringify(updatedItems));
-
                 Alert.alert('Success', 'Item updated successfully on Firebase');
             } else {
                 Alert.alert('Error', 'Item not found in Firebase');
@@ -579,7 +448,7 @@ export default function ItemsScreen() {
 
         } catch (error) {
             console.error('❌ Error updating item:', error);
-            Alert.alert('Error', 'Failed to update item');
+            Alert.alert('Error', 'Failed to update item. Please check your internet connection.');
         }
     };
 
@@ -608,7 +477,7 @@ export default function ItemsScreen() {
         closeEditItemModal();
     };
 
-    // Save category
+    // Save category - Firebase only
     const saveCategory = async () => {
         if (!isAdmin) {
             Alert.alert('Access Denied', 'Only administrators can save categories.');
@@ -623,94 +492,45 @@ export default function ItemsScreen() {
         setSavingCategory(true);
 
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
-            const categoryData = {
+            const firebaseData = {
                 name: categoryName.trim(),
                 icon: categoryIcon,
                 items_count: 0,
                 created_on: new Date().toISOString(),
-                ...(editingCategory && { id: editingCategory.id })
+                updated_at: new Date().toISOString()
             };
 
-            if (connectionMode === 'online') {
-                try {
-                    const firebaseData = {
-                        name: categoryName.trim(),
-                        icon: categoryIcon,
-                        items_count: 0,
-                        created_on: new Date().toISOString(),
-                        updated_at: new Date().toISOString()
-                    };
-
-                    let firebaseId: string;
-
-                    if (editingCategory && editingCategory.firebaseId) {
-                        const categoryDoc = doc(db, 'categories', editingCategory.firebaseId);
-                        await updateDoc(categoryDoc, firebaseData);
-                        firebaseId = editingCategory.firebaseId;
-                    } else {
-                        const categoriesCollection = collection(db, 'categories');
-                        const q = query(categoriesCollection, where('name', '==', categoryName.trim()));
-                        const querySnapshot = await getDocs(q);
-
-                        if (!querySnapshot.empty) {
-                            Alert.alert('Error', 'Category with this name already exists in Firebase!');
-                            setSavingCategory(false);
-                            return;
-                        }
-
-                        const docRef = await addDoc(collection(db, 'categories'), firebaseData);
-                        firebaseId = docRef.id;
-                    }
-
-                    const saveResult = await syncService.saveCategory({
-                        ...categoryData,
-                        id: firebaseId,
-                        firebaseId: firebaseId,
-                        icon: categoryIcon
-                    }, true);
-
-                    await loadCategories();
-                    Alert.alert('Success', `Category "${categoryName}" saved successfully to Firebase!`);
-
-                } catch (firebaseError) {
-                    const localResult = await syncService.saveCategory(categoryData, false);
-                    if (localResult.success) {
-                        await loadCategories();
-                        Alert.alert('Saved Locally', `Category "${categoryName}" saved to local storage. Will sync to Firebase when online.`);
-                    } else {
-                        Alert.alert('Error', 'Failed to save category to local storage.');
-                    }
-                }
+            if (editingCategory && editingCategory.firebaseId) {
+                const categoryDoc = doc(db, 'categories', editingCategory.firebaseId);
+                await updateDoc(categoryDoc, firebaseData);
+                Alert.alert('Success', `Category "${categoryName}" updated successfully on Firebase!`);
             } else {
-                const localResult = await syncService.saveCategory(categoryData, false);
-                if (localResult.success) {
-                    await loadCategories();
-                    Alert.alert('Saved Locally', `Category "${categoryName}" saved to local storage. Will auto-sync when online.`);
-                } else {
-                    Alert.alert('Error', 'Failed to save category to local storage.');
+                const categoriesCollection = collection(db, 'categories');
+                const q = query(categoriesCollection, where('name', '==', categoryName.trim()));
+                const querySnapshot = await getDocs(q);
+
+                if (!querySnapshot.empty) {
+                    Alert.alert('Error', 'Category with this name already exists in Firebase!');
+                    setSavingCategory(false);
+                    return;
                 }
+
+                await addDoc(collection(db, 'categories'), firebaseData);
+                Alert.alert('Success', `Category "${categoryName}" saved successfully to Firebase!`);
             }
 
+            await loadCategories();
             closeCategoryModal();
-
-            setTimeout(() => {
-                syncService.trySync().catch(syncError => {
-                    console.log('📡 [AUTO SYNC] Immediate sync failed:', syncError);
-                });
-            }, 2000);
 
         } catch (error) {
             console.error('❌ [CATEGORY SAVE] Error saving category:', error);
-            Alert.alert('Error', `Failed to save category: ${error instanceof Error ? error.message : 'Unknown error'}`);
+            Alert.alert('Error', `Failed to save category: ${error instanceof Error ? error.message : 'Unknown error'}. Please check your internet connection.`);
         } finally {
             setSavingCategory(false);
         }
     };
 
-    // Save cup
+    // Save cup - Firebase only
     const saveCup = async () => {
         if (!isAdmin) {
             Alert.alert('Access Denied', 'Only administrators can save cups.');
@@ -734,157 +554,36 @@ export default function ItemsScreen() {
         }
 
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
-            const cupData = {
+            const firebaseData = {
                 name: cupName,
                 size: cupSize,
                 stocks: stocksValue,
                 status: true,
-                ...(editingCup && { id: editingCup.id })
+                updated_at: new Date().toISOString()
             };
 
-            if (connectionMode === 'online') {
-                try {
-                    const firebaseData = {
-                        name: cupName,
-                        size: cupSize,
-                        stocks: stocksValue,
-                        status: true,
-                        updated_at: new Date().toISOString()
-                    };
-
-                    let firebaseId: string;
-
-                    if (editingCup && editingCup.firebaseId) {
-                        const cupDoc = doc(db, 'cups', editingCup.firebaseId);
-                        await updateDoc(cupDoc, firebaseData);
-                        firebaseId = editingCup.firebaseId;
-                    } else {
-                        const docRef = await addDoc(collection(db, 'cups'), {
-                            ...firebaseData,
-                            created_at: new Date().toISOString()
-                        });
-                        firebaseId = docRef.id;
-                    }
-
-                    let localSuccess;
-                    if (editingCup) {
-                        const currentCups = await syncService.getCups();
-                        const updatedCups = currentCups.map(cup =>
-                            cup.id === editingCup.id
-                                ? { ...cup, name: cupName, size: cupSize, stocks: stocksValue, firebaseId: firebaseId, isOffline: false }
-                                : cup
-                        );
-                        await syncService.saveCups(updatedCups);
-                        localSuccess = true;
-                    } else {
-                        const currentCups = await syncService.getCups();
-                        const newCup: CupItem = {
-                            id: firebaseId,
-                            name: cupName,
-                            size: cupSize,
-                            stocks: stocksValue,
-                            status: true,
-                            isOffline: false,
-                            firebaseId: firebaseId
-                        };
-                        const updatedCups = [...currentCups, newCup];
-                        await syncService.saveCups(updatedCups);
-                        localSuccess = true;
-                    }
-
-                    if (localSuccess) {
-                        await loadCups();
-                        Alert.alert('Success', `Cup "${cupName}" saved successfully to Firebase!`);
-                    } else {
-                        await loadCups();
-                        Alert.alert('Success', `Cup "${cupName}" saved to Firebase!`);
-                    }
-
-                } catch (firebaseError) {
-                    let localSuccess;
-                    if (editingCup) {
-                        const currentCups = await syncService.getCups();
-                        const updatedCups = currentCups.map(cup =>
-                            cup.id === editingCup.id
-                                ? { ...cup, name: cupName, size: cupSize, stocks: stocksValue }
-                                : cup
-                        );
-                        await syncService.saveCups(updatedCups);
-                        localSuccess = true;
-                    } else {
-                        const currentCups = await syncService.getCups();
-                        const newCup: CupItem = {
-                            id: Date.now().toString(),
-                            name: cupName,
-                            size: cupSize,
-                            stocks: stocksValue,
-                            status: true,
-                            isOffline: true
-                        };
-                        const updatedCups = [...currentCups, newCup];
-                        await syncService.saveCups(updatedCups);
-                        localSuccess = true;
-                    }
-
-                    if (localSuccess) {
-                        await loadCups();
-                        Alert.alert('Saved Locally', `Cup "${cupName}" saved to local storage. Auto-sync triggered for Firebase.`);
-                    } else {
-                        Alert.alert('Error', 'Failed to save cup to local storage.');
-                    }
-                }
+            if (editingCup && editingCup.firebaseId) {
+                const cupDoc = doc(db, 'cups', editingCup.firebaseId);
+                await updateDoc(cupDoc, firebaseData);
+                Alert.alert('Success', `Cup "${cupName}" updated successfully on Firebase!`);
             } else {
-                let localSuccess;
-                if (editingCup) {
-                    const currentCups = await syncService.getCups();
-                    const updatedCups = currentCups.map(cup =>
-                        cup.id === editingCup.id
-                            ? { ...cup, name: cupName, size: cupSize, stocks: stocksValue }
-                            : cup
-                    );
-                    await syncService.saveCups(updatedCups);
-                    localSuccess = true;
-                } else {
-                    const currentCups = await syncService.getCups();
-                    const newCup: CupItem = {
-                        id: Date.now().toString(),
-                        name: cupName,
-                        size: cupSize,
-                        stocks: stocksValue,
-                        status: true,
-                        isOffline: true
-                    };
-                    const updatedCups = [...currentCups, newCup];
-                    await syncService.saveCups(updatedCups);
-                    localSuccess = true;
-                }
-
-                if (localSuccess) {
-                    await loadCups();
-                    Alert.alert('Saved Locally', `Cup "${cupName}" saved to local storage. Will auto-sync when online.`);
-                } else {
-                    Alert.alert('Error', 'Failed to save cup to local storage.');
-                }
+                await addDoc(collection(db, 'cups'), {
+                    ...firebaseData,
+                    created_at: new Date().toISOString()
+                });
+                Alert.alert('Success', `Cup "${cupName}" saved successfully to Firebase!`);
             }
 
+            await loadCups();
             closeCupModal();
-
-            setTimeout(() => {
-                syncService.trySync().catch(syncError => {
-                    console.log('📡 [AUTO SYNC] Immediate sync failed:', syncError);
-                });
-            }, 2000);
 
         } catch (error) {
             console.error('❌ [CUP SAVE] Error saving cup:', error);
-            Alert.alert('Error', `Failed to save cup: ${error instanceof Error ? error.message : 'Unknown error'}`);
+            Alert.alert('Error', `Failed to save cup: ${error instanceof Error ? error.message : 'Unknown error'}. Please check your internet connection.`);
         }
     };
 
-    // Delete category
+    // Delete category - Firebase only
     const deleteCategory = async (id: string) => {
         if (!isAdmin) {
             Alert.alert('Access Denied', 'Only administrators can delete categories.');
@@ -901,90 +600,35 @@ export default function ItemsScreen() {
                     style: 'destructive',
                     onPress: async () => {
                         try {
-                            const syncService = OfflineSyncService.getInstance();
-                            const connectionMode = await getConnectionMode();
-
                             const categoryToDelete = categories.find(cat => cat.id === id);
                             if (!categoryToDelete) {
                                 Alert.alert('Error', 'Category not found');
                                 return;
                             }
 
-                            const localSuccess = await syncService.deleteLocalCategory(id);
+                            if (categoryToDelete.firebaseId) {
+                                // Delete from Firebase
+                                const categoryDoc = doc(db, 'categories', categoryToDelete.firebaseId);
+                                await deleteDoc(categoryDoc);
 
-                            if (!localSuccess) {
-                                Alert.alert('Error', 'Failed to delete category from local storage');
-                                return;
-                            }
+                                // Update items with this category to 'Uncategorized'
+                                const itemsToUpdate = menuItems.filter(item => item.category === categoryToDelete.name);
 
-                            const localItems = await syncService.getItems();
-                            const itemsToUpdate = localItems.filter(item => item.category === categoryToDelete.name);
-
-                            if (itemsToUpdate.length > 0) {
-                                const updatedItems = localItems.map(item =>
-                                    item.category === categoryToDelete.name
-                                        ? { ...item, category: 'Uncategorized' }
-                                        : item
-                                );
-                                await syncService.setItem('localItems', JSON.stringify(updatedItems));
-                            }
-
-                            if (connectionMode === 'online' && !categoryToDelete.isOffline && categoryToDelete.firebaseId) {
-                                try {
-                                    const categoryDoc = doc(db, 'categories', categoryToDelete.firebaseId);
-                                    await deleteDoc(categoryDoc);
-
-                                    if (itemsToUpdate.length > 0) {
-                                        for (const item of itemsToUpdate) {
-                                            if (!item.isOffline && item.firebaseId) {
-                                                try {
-                                                    const itemDoc = doc(db, 'items', item.firebaseId);
-                                                    await updateDoc(itemDoc, {
-                                                        category: 'Uncategorized',
-                                                        updated_at: new Date().toISOString()
-                                                    });
-                                                } catch (itemError) {
-                                                    console.log('⚠️ Failed to update item on Firebase:', item.name);
-                                                }
-                                            }
+                                for (const item of itemsToUpdate) {
+                                    if (item.firebaseId) {
+                                        try {
+                                            const itemDoc = doc(db, 'items', item.firebaseId);
+                                            await updateDoc(itemDoc, {
+                                                category: 'Uncategorized',
+                                                updated_at: new Date().toISOString()
+                                            });
+                                        } catch (itemError) {
+                                            console.log('⚠️ Failed to update item on Firebase:', item.name);
                                         }
                                     }
-
-                                    Alert.alert('Success', 'Category deleted successfully from both local and Firebase!');
-
-                                } catch (firebaseError) {
-                                    const pendingDelete: PendingItem = {
-                                        id: id,
-                                        type: 'DELETE_CATEGORY',
-                                        data: { id: id, name: categoryToDelete.name, firebaseId: categoryToDelete.firebaseId },
-                                        timestamp: Date.now(),
-                                        retryCount: 0
-                                    };
-
-                                    const pendingItems = await syncService.getPendingItems();
-                                    const filteredPendingItems = pendingItems.filter(item => item.id !== id);
-
-                                    await syncService.setItem('pendingItems', JSON.stringify(filteredPendingItems));
-
-                                    Alert.alert('Deleted Locally', 'Category deleted from local storage. Firebase deletion will be retried later.');
-                                }
-                            } else {
-                                if (!categoryToDelete.isOffline && categoryToDelete.firebaseId) {
-                                    const pendingDelete: PendingItem = {
-                                        id: id,
-                                        type: 'DELETE_CATEGORY',
-                                        data: { id: id, name: categoryToDelete.name, firebaseId: categoryToDelete.firebaseId },
-                                        timestamp: Date.now(),
-                                        retryCount: 0
-                                    };
-
-                                    const pendingItems = await syncService.getPendingItems();
-                                    const filteredPendingItems = pendingItems.filter(item => item.id !== id);
-
-                                    await syncService.setItem('pendingItems', JSON.stringify(filteredPendingItems));
                                 }
 
-                                Alert.alert('Deleted Locally', 'Category deleted from local storage.' + (!categoryToDelete.isOffline ? ' Will sync deletion when online.' : ''));
+                                Alert.alert('Success', 'Category deleted successfully from Firebase!');
                             }
 
                             setCategories(prev => prev.filter(cat => cat.id !== id));
@@ -996,7 +640,7 @@ export default function ItemsScreen() {
 
                         } catch (error) {
                             console.error('❌ [FIREBASE DELETE] Error in delete process:', error);
-                            Alert.alert('Error', `Failed to delete category: ${error instanceof Error ? error.message : 'Unknown error'}`);
+                            Alert.alert('Error', `Failed to delete category: ${error instanceof Error ? error.message : 'Unknown error'}. Please check your internet connection.`);
                         }
                     }
                 }
@@ -1004,7 +648,7 @@ export default function ItemsScreen() {
         );
     };
 
-    // Delete cup
+    // Delete cup - Firebase only
     const deleteCup = async (id: string) => {
         if (!isAdmin) {
             Alert.alert('Access Denied', 'Only administrators can delete cups.');
@@ -1021,66 +665,23 @@ export default function ItemsScreen() {
                     style: 'destructive',
                     onPress: async () => {
                         try {
-                            const syncService = OfflineSyncService.getInstance();
-                            const connectionMode = await getConnectionMode();
-
                             const cupToDelete = cupItems.find(cup => cup.id === id);
                             if (!cupToDelete) {
                                 Alert.alert('Error', 'Cup not found');
                                 return;
                             }
 
-                            const currentCups = await syncService.getCups();
-                            const updatedCups = currentCups.filter(cup => cup.id !== id);
-                            await syncService.saveCups(updatedCups);
-
-                            if (connectionMode === 'online' && !cupToDelete.isOffline && cupToDelete.firebaseId) {
-                                try {
-                                    const cupDoc = doc(db, 'cups', cupToDelete.firebaseId);
-                                    await deleteDoc(cupDoc);
-
-                                    Alert.alert('Success', 'Cup deleted successfully from both local and Firebase!');
-
-                                } catch (firebaseError) {
-                                    const pendingDelete: PendingItem = {
-                                        id: id,
-                                        type: 'DELETE_CUP',
-                                        data: { id: id, name: cupToDelete.name, firebaseId: cupToDelete.firebaseId },
-                                        timestamp: Date.now(),
-                                        retryCount: 0
-                                    };
-
-                                    const pendingItems = await syncService.getPendingItems();
-                                    const filteredPendingItems = pendingItems.filter(item => item.id !== id);
-
-                                    await syncService.setItem('pendingItems', JSON.stringify(filteredPendingItems));
-
-                                    Alert.alert('Deleted Locally', 'Cup deleted from local storage. Firebase deletion will be retried later.');
-                                }
-                            } else {
-                                if (!cupToDelete.isOffline && cupToDelete.firebaseId) {
-                                    const pendingDelete: PendingItem = {
-                                        id: id,
-                                        type: 'DELETE_CUP',
-                                        data: { id: id, name: cupToDelete.name, firebaseId: cupToDelete.firebaseId },
-                                        timestamp: Date.now(),
-                                        retryCount: 0
-                                    };
-
-                                    const pendingItems = await syncService.getPendingItems();
-                                    const filteredPendingItems = pendingItems.filter(item => item.id !== id);
-
-                                    await syncService.setItem('pendingItems', JSON.stringify(filteredPendingItems));
-                                }
-
-                                Alert.alert('Deleted Locally', 'Cup deleted from local storage.' + (!cupToDelete.isOffline ? ' Will sync deletion when online.' : ''));
+                            if (cupToDelete.firebaseId) {
+                                const cupDoc = doc(db, 'cups', cupToDelete.firebaseId);
+                                await deleteDoc(cupDoc);
+                                Alert.alert('Success', 'Cup deleted successfully from Firebase!');
                             }
 
                             setCupItems(prev => prev.filter(cup => cup.id !== id));
 
                         } catch (error) {
                             console.error('❌ [CUP DELETE] Error in delete process:', error);
-                            Alert.alert('Error', `Failed to delete cup: ${error instanceof Error ? error.message : 'Unknown error'}`);
+                            Alert.alert('Error', `Failed to delete cup: ${error instanceof Error ? error.message : 'Unknown error'}. Please check your internet connection.`);
                         }
                     }
                 }
@@ -1088,7 +689,7 @@ export default function ItemsScreen() {
         );
     };
 
-    // Update cup stocks
+    // Update cup stocks - Firebase only
     const updateCupStocks = async (id: string, newStocks: number) => {
         if (!isAdmin) {
             Alert.alert('Access Denied', 'Only administrators can update cup stocks.');
@@ -1096,25 +697,7 @@ export default function ItemsScreen() {
         }
 
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
             const cupToUpdate = cupItems.find(cup => cup.id === id);
-            const isOfflineCup = cupToUpdate?.isOffline;
-
-            if (connectionMode === 'offline' || isOfflineCup) {
-                setCupItems(prev => prev.map(cup =>
-                    cup.id === id ? { ...cup, stocks: newStocks } : cup
-                ));
-
-                const updatedCups = cupItems.map(cup =>
-                    cup.id === id ? { ...cup, stocks: newStocks } : cup
-                );
-                await syncService.saveCups(updatedCups);
-
-                Alert.alert('Success', 'Cup stocks updated in local storage');
-                return;
-            }
 
             if (cupToUpdate?.firebaseId) {
                 const cupDoc = doc(db, 'cups', cupToUpdate.firebaseId);
@@ -1127,11 +710,6 @@ export default function ItemsScreen() {
                     cup.id === id ? { ...cup, stocks: newStocks } : cup
                 ));
 
-                const updatedCups = cupItems.map(cup =>
-                    cup.id === id ? { ...cup, stocks: newStocks } : cup
-                );
-                await syncService.saveCups(updatedCups);
-
                 Alert.alert('Success', 'Cup stocks updated on Firebase');
             } else {
                 Alert.alert('Error', 'Cup not found in Firebase');
@@ -1139,7 +717,7 @@ export default function ItemsScreen() {
 
         } catch (error) {
             console.error('❌ Error updating cup stocks:', error);
-            Alert.alert('Error', 'Failed to update cup stocks');
+            Alert.alert('Error', 'Failed to update cup stocks. Please check your internet connection.');
         }
     };
 
@@ -1172,7 +750,7 @@ export default function ItemsScreen() {
         closeEditStocksModal();
     };
 
-    // Delete item
+    // Delete item - Firebase only
     const deleteItem = async (id: string) => {
         if (!isAdmin) {
             Alert.alert('Access Denied', 'Only administrators can delete items.');
@@ -1190,85 +768,23 @@ export default function ItemsScreen() {
                     onPress: async () => {
                         setLoading(true);
                         try {
-                            const syncService = OfflineSyncService.getInstance();
-                            const connectionMode = await getConnectionMode();
-
                             const itemToDelete = menuItems.find(item => item.id === id);
                             if (!itemToDelete) {
                                 Alert.alert('Error', 'Item not found');
                                 return;
                             }
 
-                            const isOfflineItem = itemToDelete?.isOffline;
-
-                            const localSuccess = await syncService.deleteLocalItem(id);
-
-                            if (!localSuccess) {
-                                Alert.alert('Error', 'Failed to delete item from local storage');
-                                return;
+                            if (itemToDelete.firebaseId) {
+                                const itemDoc = doc(db, 'items', itemToDelete.firebaseId);
+                                await deleteDoc(itemDoc);
+                                Alert.alert('Success', 'Item deleted successfully from Firebase!');
                             }
 
-                            if (connectionMode === 'online' && !isOfflineItem && itemToDelete.firebaseId) {
-                                try {
-                                    const itemDoc = doc(db, 'items', itemToDelete.firebaseId);
-                                    await deleteDoc(itemDoc);
-
-                                    setMenuItems(prev => prev.filter(item => item.id !== id));
-
-                                    Alert.alert('Success', 'Item deleted successfully from both local storage and Firebase!');
-
-                                } catch (firebaseError) {
-                                    const pendingDelete: PendingItem = {
-                                        id: id,
-                                        type: 'DELETE_ITEM',
-                                        data: {
-                                            id: id,
-                                            name: itemToDelete.name,
-                                            firebaseId: itemToDelete.firebaseId
-                                        },
-                                        timestamp: Date.now(),
-                                        retryCount: 0
-                                    };
-
-                                    const pendingItems = await syncService.getPendingItems();
-                                    const filteredPendingItems = pendingItems.filter(item => item.id !== id);
-                                    filteredPendingItems.push(pendingDelete);
-
-                                    await syncService.setItem('pendingItems', JSON.stringify(filteredPendingItems));
-
-                                    setMenuItems(prev => prev.filter(item => item.id !== id));
-
-                                    Alert.alert('Deleted Locally', 'Item deleted from local storage. Firebase deletion will be retried later.');
-                                }
-                            } else {
-                                if (!isOfflineItem && itemToDelete.firebaseId) {
-                                    const pendingDelete: PendingItem = {
-                                        id: id,
-                                        type: 'DELETE_ITEM',
-                                        data: {
-                                            id: id,
-                                            name: itemToDelete.name,
-                                            firebaseId: itemToDelete.firebaseId
-                                        },
-                                        timestamp: Date.now(),
-                                        retryCount: 0
-                                    };
-
-                                    const pendingItems = await syncService.getPendingItems();
-                                    const filteredPendingItems = pendingItems.filter(item => item.id !== id);
-                                    filteredPendingItems.push(pendingDelete);
-
-                                    await syncService.setItem('pendingItems', JSON.stringify(filteredPendingItems));
-                                }
-
-                                setMenuItems(prev => prev.filter(item => item.id !== id));
-
-                                Alert.alert('Deleted Locally', 'Item deleted from local storage.' + (!isOfflineItem ? ' Will sync deletion when online.' : ''));
-                            }
+                            setMenuItems(prev => prev.filter(item => item.id !== id));
 
                         } catch (error) {
                             console.error('❌ Error in delete process:', error);
-                            Alert.alert('Error', `Failed to delete item: ${error instanceof Error ? error.message : 'Unknown error'}`);
+                            Alert.alert('Error', `Failed to delete item: ${error instanceof Error ? error.message : 'Unknown error'}. Please check your internet connection.`);
                         } finally {
                             setLoading(false);
                         }
@@ -1278,7 +794,7 @@ export default function ItemsScreen() {
         );
     };
 
-    // Toggle item status
+    // Toggle item status - Firebase only
     const toggleStatus = async (id: string) => {
         if (!isAdmin) {
             Alert.alert('Access Denied', 'Only administrators can toggle item status.');
@@ -1286,14 +802,6 @@ export default function ItemsScreen() {
         }
 
         try {
-            const connectionMode = await getConnectionMode();
-            if (connectionMode === 'offline') {
-                setMenuItems(prev => prev.map(item =>
-                    item.id === id ? { ...item, status: !item.status } : item
-                ));
-                return;
-            }
-
             const item = menuItems.find(item => item.id === id);
             if (item?.firebaseId) {
                 const itemDoc = doc(db, 'items', item.firebaseId);
@@ -1308,6 +816,7 @@ export default function ItemsScreen() {
             }
         } catch (error) {
             console.error('Error updating status:', error);
+            Alert.alert('Error', 'Failed to update item status. Please check your internet connection.');
         }
     };
 
@@ -1315,13 +824,10 @@ export default function ItemsScreen() {
     // PRINTING & PREVIEW FUNCTIONS
     // ==========================================
 
-    // ✅ NEW: Get today's consumed quantities per item name
-    // Only counts items from DONE (paid) orders whose timestamp is TODAY.
-    // Cancelled items and cancelled/other-day orders are excluded.
+    // Get today's consumed quantities per item name from Firebase
     const getTodayConsumedMap = async (): Promise<Record<string, number>> => {
         const consumedMap: Record<string, number> = {};
 
-        // Start of today (local time)
         const now = new Date();
         const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
 
@@ -1339,40 +845,20 @@ export default function ItemsScreen() {
         let allOrders: any[] = [];
 
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'online') {
-                // Fetch ALL orders from Firebase (so yesterday's orders are excluded properly)
-                const ordersCollection = collection(db, 'orders');
-                const snapshot = await getDocs(ordersCollection);
-                allOrders = snapshot.docs.map(d => ({ ...d.data(), firebaseId: d.id }));
-            } else {
-                // Offline → use local pendingReceipts
-                const localOrders = await syncService.getPendingReceipts();
-                allOrders = localOrders || [];
-            }
+            const ordersCollection = collection(db, 'orders');
+            const snapshot = await getDocs(ordersCollection);
+            allOrders = snapshot.docs.map(d => ({ ...d.data(), firebaseId: d.id }));
         } catch (err) {
             console.log('⚠️ [PRINT] Failed to fetch orders for today-consumed calc:', err);
-            // Fallback: try local
-            try {
-                const syncService = OfflineSyncService.getInstance();
-                const localOrders = await syncService.getPendingReceipts();
-                allOrders = localOrders || [];
-            } catch {
-                allOrders = [];
-            }
+            allOrders = [];
         }
 
-        // Only DONE / paid orders count as "consumed"
         const paidOrders = allOrders.filter(o => {
             const status = (o.status || '').toLowerCase();
             return status === 'paid' || status === 'done';
         });
 
         for (const order of paidOrders) {
-            // Determine the order's timestamp. Prefer updated_at (when it became DONE),
-            // fallback to timestamp / created_at.
             const orderTime =
                 order.updated_at ||
                 order.timestamp ||
@@ -1380,39 +866,25 @@ export default function ItemsScreen() {
                 '';
 
             if (!isToday(orderTime)) {
-                // ✅ Skip previous-day orders
                 continue;
             }
 
             const items = Array.isArray(order.items) ? order.items : [];
             for (const it of items) {
-                if (!it || it.cancelled) continue; // skip cancelled items
+                if (!it || it.cancelled) continue;
                 const name = (it.name || '').trim();
                 const qty = Number(it.quantity) || 0;
                 if (!name || qty <= 0) continue;
 
-                // Case-insensitive grouping to be safe
                 const key = name.toLowerCase();
-                // Preserve display name (first occurrence)
                 if (!consumedMap[key]) {
                     consumedMap[key] = 0;
-                    (consumedMap as any)[`__display_${key}`] = name;
                 }
                 consumedMap[key] += qty;
             }
         }
 
-        // Strip display helper keys
-        const cleanMap: Record<string, number> = {};
-        for (const k of Object.keys(consumedMap)) {
-            if (k.startsWith('__display_')) continue;
-            cleanMap[k] = consumedMap[k];
-        }
-
-        // Attach display names via a parallel map on the object itself
-        // (we'll just re-lookup using menuItems when generating the receipt)
-
-        return cleanMap;
+        return consumedMap;
     };
 
     const generateInventoryReceiptContent = async (): Promise<string> => {
@@ -1420,7 +892,6 @@ export default function ItemsScreen() {
         const dateStr = currentDate.toLocaleDateString();
         const currentTime = currentDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-        // ✅ Fetch today's consumed map
         const consumedMap = await getTodayConsumedMap();
 
         let receiptContent = `\n\n       KAPESPOT INVENTORY\n`;
@@ -1429,23 +900,19 @@ export default function ItemsScreen() {
         receiptContent += `(Present Day Only)\n`;
         receiptContent += `==============================\n\n`;
 
-        // Column headers
         receiptContent += `ITEM NAME         STOCKS  CONSUME\n`;
         receiptContent += `------------------------------\n`;
 
         let printedCount = 0;
 
-        // Loop through items — but ONLY show ones with today's consumption > 0
         menuItems.forEach((item) => {
             const key = (item.name || '').trim().toLowerCase();
             const todayConsume = consumedMap[key] || 0;
 
-            // ✅ Skip items with no consumption today
             if (todayConsume <= 0) return;
 
             printedCount++;
 
-            // Truncate item name if too long
             let itemName = item.name.substring(0, 16);
             if (item.name.length > 16) {
                 itemName = item.name.substring(0, 13) + '...';
@@ -1540,6 +1007,7 @@ export default function ItemsScreen() {
                 throw new Error('Bluetooth is not connected. Please connect to printer first.');
             }
 
+            const { OfflineSyncService } = await import('@/lib/offline-sync');
             const syncService = OfflineSyncService.getInstance();
             const bluetoothService = await syncService.getItem('bluetoothService');
 
@@ -1550,23 +1018,19 @@ export default function ItemsScreen() {
             const serviceData = JSON.parse(bluetoothService);
             const { peripheralId, serviceId, transfer } = serviceData;
 
-            // Ensure BleManager is ready
             try {
                 await BleManager.checkState();
             } catch {
                 await BleManager.start({ showAlert: false });
             }
 
-            // Thermal printer commands
             const initializePrinter = [0x1B, 0x40];
             const leftAlign = [0x1B, 0x61, 0x00];
             const lineFeed = [0x0A];
             const paperCut = [0x1D, 0x56, 0x41, 0x10];
 
-            // Convert text to bytes
             const textBytes = Array.from(new TextEncoder().encode(data));
 
-            // Split data into chunks
             const CHUNK_SIZE = 100;
             const chunks: number[][] = [];
 
@@ -1584,7 +1048,6 @@ export default function ItemsScreen() {
             const lastChunk = chunks[chunks.length - 1];
             lastChunk.push(...lineFeed, ...lineFeed, ...paperCut);
 
-            // Send chunks with delay
             for (let i = 0; i < chunks.length; i++) {
                 const chunk = chunks[i];
                 await BleManager.write(
@@ -1632,7 +1095,7 @@ export default function ItemsScreen() {
                                     {activeSidebar === 'categories' && 'Categories'}
                                     {activeSidebar === 'cups' && 'Cups'}
                                 </ThemedText>
-                                
+
                                 <ThemedView style={styles.headerButtonsRow}>
                                     {/* PREVIEW BUTTON */}
                                     <TouchableOpacity
@@ -1643,10 +1106,10 @@ export default function ItemsScreen() {
                                         onPress={openPreviewModal}
                                         disabled={menuItems.length === 0 || activeSidebar !== 'food-items'}
                                     >
-                                        <Feather 
-                                            name="eye" 
-                                            size={18} 
-                                            color={(menuItems.length === 0 || activeSidebar !== 'food-items') ? "#C4A484" : "#874E3B"} 
+                                        <Feather
+                                            name="eye"
+                                            size={18}
+                                            color={(menuItems.length === 0 || activeSidebar !== 'food-items') ? "#C4A484" : "#874E3B"}
                                         />
                                     </TouchableOpacity>
 
@@ -1662,10 +1125,10 @@ export default function ItemsScreen() {
                                         {isPrinting ? (
                                             <ActivityIndicator size="small" color="#C4A484" />
                                         ) : (
-                                            <Feather 
-                                                name="printer" 
-                                                size={18} 
-                                                color={(!isBluetoothConnected || menuItems.length === 0 || activeSidebar !== 'food-items') ? "#C4A484" : "#874E3B"} 
+                                            <Feather
+                                                name="printer"
+                                                size={18}
+                                                color={(!isBluetoothConnected || menuItems.length === 0 || activeSidebar !== 'food-items') ? "#C4A484" : "#874E3B"}
                                             />
                                         )}
                                     </TouchableOpacity>
@@ -1726,8 +1189,8 @@ export default function ItemsScreen() {
                         {/* Food Items Table */}
                         {activeSidebar === 'food-items' && (
                             <ThemedView style={styles.tableSection}>
-                                 <ScrollView 
-                                    horizontal 
+                                <ScrollView
+                                    horizontal
                                     showsHorizontalScrollIndicator={true}
                                     contentContainerStyle={styles.horizontalScrollContent}
                                     overScrollMode="never"
@@ -1824,7 +1287,7 @@ export default function ItemsScreen() {
 
                                             {(() => {
                                                 let firstPage, secondPage;
-                                                
+
                                                 if (currentPage % 2 === 1) {
                                                     firstPage = currentPage;
                                                     secondPage = currentPage + 1;
@@ -1832,11 +1295,11 @@ export default function ItemsScreen() {
                                                     firstPage = currentPage - 1;
                                                     secondPage = currentPage;
                                                 }
-                                                
+
                                                 const pageNumbers = [];
                                                 if (firstPage <= totalPages) pageNumbers.push(firstPage);
                                                 if (secondPage <= totalPages) pageNumbers.push(secondPage);
-                                                
+
                                                 return (
                                                     <>
                                                         {pageNumbers.map((pageNum) => (
@@ -1856,7 +1319,7 @@ export default function ItemsScreen() {
                                                                 </ThemedText>
                                                             </TouchableOpacity>
                                                         ))}
-                                                        
+
                                                         {secondPage < totalPages && (
                                                             <ThemedText style={styles.pageDots}>...</ThemedText>
                                                         )}
@@ -1880,8 +1343,8 @@ export default function ItemsScreen() {
                         {/* Categories Table */}
                         {activeSidebar === 'categories' && (
                             <ThemedView style={styles.tableSection}>
-                                <ScrollView 
-                                    horizontal 
+                                <ScrollView
+                                    horizontal
                                     showsHorizontalScrollIndicator={true}
                                     contentContainerStyle={styles.horizontalScrollContent}
                                     overScrollMode="never"
@@ -1923,7 +1386,7 @@ export default function ItemsScreen() {
                                                             />
                                                         </ThemedView>
                                                         <ThemedText style={[styles.cellText, styles.categoryNameCell]}>
-                                                            {category.name} {category.isOffline && '📱'}
+                                                            {category.name}
                                                         </ThemedText>
                                                         <ThemedText style={[styles.cellText, styles.categoryItemsCell]}>
                                                             {category.items_count}
@@ -1945,16 +1408,6 @@ export default function ItemsScreen() {
                                                                 >
                                                                     <Feather name="trash-2" size={16} color="#DC2626" />
                                                                 </TouchableOpacity>
-                                                                <ThemedView style={[
-                                                                    styles.checkIndicator,
-                                                                    category.isOffline ? styles.offlineCheck : styles.onlineCheck
-                                                                ]}>
-                                                                    <Feather
-                                                                        name="check"
-                                                                        size={14}
-                                                                        color={category.isOffline ? "#666" : "#0084FF"}
-                                                                    />
-                                                                </ThemedView>
                                                             </ThemedView>
                                                         )}
                                                     </ThemedView>
@@ -1969,8 +1422,8 @@ export default function ItemsScreen() {
                         {/* Cups Table */}
                         {activeSidebar === 'cups' && (
                             <ThemedView style={styles.tableSection}>
-                                <ScrollView 
-                                    horizontal 
+                                <ScrollView
+                                    horizontal
                                     showsHorizontalScrollIndicator={true}
                                     contentContainerStyle={styles.horizontalScrollContent}
                                     overScrollMode="never"
@@ -2004,7 +1457,7 @@ export default function ItemsScreen() {
                                                 cupItems.map((cup, index) => (
                                                     <ThemedView key={`${cup.id}-${index}`} style={styles.tableRow}>
                                                         <ThemedText style={[styles.cellText, styles.cupNameCell]}>
-                                                            {cup.name} {cup.isOffline && '📱'}
+                                                            {cup.name}
                                                         </ThemedText>
                                                         <ThemedText style={[styles.cellText, styles.cupSizeCell]}>{cup.size || 'N/A'}</ThemedText>
                                                         <ThemedText style={[styles.cellText, styles.cupStocksCell]}>{cup.stocks}</ThemedText>
@@ -2736,7 +2189,7 @@ const styles = StyleSheet.create({
     actionsHeader: {
         width: 130,
         textAlign: 'center',
-        
+
     },
     categoryIconHeader: {
         width: 70,
@@ -3078,7 +2531,7 @@ const styles = StyleSheet.create({
         padding: 20,
         alignItems: 'center',
         backgroundColor: 'rgba(223, 204, 175, 0.7)',
-        
+
     },
     emptyContainer: {
         padding: 20,
@@ -3138,14 +2591,14 @@ const styles = StyleSheet.create({
     },
     inputContainer: {
         marginTop: 16,
-         backgroundColor: 'transparent'
+        backgroundColor: 'transparent'
     },
     inputLabel: {
         fontSize: 16,
         color: '#5A3921',
         fontWeight: '500',
         marginBottom: 8,
-       
+
     },
     stocksInput: {
         backgroundColor: '#FFFFFF',

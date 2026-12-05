@@ -22,14 +22,12 @@ import Navbar from '@/components/Navbar';
 import { NetworkScanner } from '@/lib/network-scanner';
 import { useFocusEffect } from '@react-navigation/native';
 import React from 'react';
-import { OfflineSyncService } from '@/lib/offline-sync';
 import { Svg, Line, Rect, Text as SvgText, G } from 'react-native-svg';
 import {
     getFirestore,
     collection,
     getDocs,
     query,
-    where,
     orderBy,
     addDoc,
     serverTimestamp,
@@ -38,10 +36,9 @@ import {
     onSnapshot
 } from 'firebase/firestore';
 import { app } from '@/lib/firebase-config';
-import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import BleManager from 'react-native-ble-manager';
-import ReactNativeBlobUtil from 'react-native-blob-util'; 
+import ReactNativeBlobUtil from 'react-native-blob-util';
 
 interface OrderData {
     orderId: string;
@@ -61,13 +58,6 @@ interface SalesData {
     customers: string[];
 }
 
-interface ExpenseItem {
-    id?: string;
-    description: string;
-    cost: number;
-    timestamp: any;
-    createdAt?: string;
-}
 interface ExpenseEntry {
     description: string;
     cost: number;
@@ -94,21 +84,21 @@ const CHART_WIDTH = (width - 100) / 2;
 const CHART_HEIGHT = 180;
 
 // Simple Bar Chart Component (supports both small and expanded mode)
-const SimpleBarChart = ({ 
-    data, 
-    labels, 
-    color = '#874E3B', 
-    title, 
-    expanded = false 
-}: { 
-    data: number[], 
-    labels: string[], 
-    color?: string, 
-    title: string, 
-    expanded?: boolean 
+const SimpleBarChart = ({
+    data,
+    labels,
+    color = '#874E3B',
+    title,
+    expanded = false
+}: {
+    data: number[],
+    labels: string[],
+    color?: string,
+    title: string,
+    expanded?: boolean
 }) => {
     const maxValue = Math.max(...data, 1);
-    
+
     // Adjust size based on expanded mode
     const chartWidth = expanded ? width - 80 : CHART_WIDTH;
     const chartHeight = expanded ? height * 0.45 : CHART_HEIGHT;
@@ -212,7 +202,6 @@ const RecentSalesList = ({ orders }: { orders: OrderData[] }) => {
 export default function SalesExpenseScreen() {
     const [orders, setOrders] = useState<OrderData[]>([]);
     const [loading, setLoading] = useState(false);
-    const [isOnlineMode, setIsOnlineMode] = useState<boolean>(false);
     const [salesData, setSalesData] = useState<SalesData[]>([]);
     const [modalVisible, setModalVisible] = useState(false);
     const [savingExpense, setSavingExpense] = useState(false);
@@ -221,13 +210,13 @@ export default function SalesExpenseScreen() {
     const [allExpenses, setAllExpenses] = useState<ExpenseDocument[]>([]);
     const [loadingExpenses, setLoadingExpenses] = useState(false);
     const [exportingExpenses, setExportingExpenses] = useState(false);
-    
+
     // TODAY TOTAL
     const [todayTotal, setTodayTotal] = useState(0);
-    
+
     // EXPANDED CHART STATE
     const [expandedChart, setExpandedChart] = useState<'sales' | 'orders' | null>(null);
-    
+
     const [isBluetoothConnected, setIsBluetoothConnected] = useState<boolean>(false);
     const [bluetoothDeviceName, setBluetoothDeviceName] = useState<string>('');
     const [bluetoothConnection, setBluetoothConnection] = useState<BluetoothConnection | null>(null);
@@ -252,19 +241,19 @@ export default function SalesExpenseScreen() {
                 now.getDate() + 1,
                 0, 0, 0, 0
             );
-            
+
             const msUntilMidnight = midnight.getTime() - now.getTime();
 
             timer = setTimeout(() => {
                 setTodayTotal(0);
                 setSalesData([]);
                 setOrders([]);
-                
+
                 setTimeout(() => {
                     loadOrders();
                     scheduleMidnightReset();
                 }, 2000);
-                
+
             }, msUntilMidnight);
         };
 
@@ -283,14 +272,14 @@ export default function SalesExpenseScreen() {
     useFocusEffect(
         React.useCallback(() => {
             const currentDate = new Date().toDateString();
-            
+
             if (currentDate !== lastCheckDate) {
                 setTodayTotal(0);
                 setSalesData([]);
                 setOrders([]);
                 setLastCheckDate(currentDate);
             }
-            
+
             loadOrders();
             checkFirebaseData();
         }, [lastCheckDate])
@@ -298,100 +287,79 @@ export default function SalesExpenseScreen() {
 
     // Real-time Firebase listener for sales data and today's total
     useEffect(() => {
-        const setupRealTimeSalesListener = async () => {
-            try {
-                const connectionMode = await getConnectionMode();
+        const ordersCollection = collection(db, 'orders');
+        const ordersQuery = query(
+            ordersCollection,
+            orderBy('timestamp', 'desc')
+        );
 
-                if (connectionMode === 'online') {
-                    const ordersCollection = collection(db, 'orders');
-                    const ordersQuery = query(
-                        ordersCollection,
-                        orderBy('timestamp', 'desc')
-                    );
+        const unsubscribe = onSnapshot(ordersQuery, (snapshot) => {
+            const firebaseOrders: OrderData[] = [];
 
-                    const unsubscribe = onSnapshot(ordersQuery, (snapshot) => {
-                        const firebaseOrders: OrderData[] = [];
+            snapshot.forEach((doc) => {
+                const data = doc.data();
+                const order: OrderData = {
+                    orderId: data.orderId || doc.id,
+                    customerName: data.customerName || 'Unknown Customer',
+                    items: data.items || [],
+                    subtotal: Number(data.subtotal) || 0,
+                    total: Number(data.total) || 0,
+                    timestamp: data.timestamp || data.created_at || new Date().toISOString(),
+                    status: data.status || 'paid',
+                    firebaseId: doc.id
+                };
+                firebaseOrders.push(order);
+            });
 
-                        snapshot.forEach((doc) => {
-                            const data = doc.data();
-                            const order: OrderData = {
-                                orderId: data.orderId || doc.id,
-                                customerName: data.customerName || 'Unknown Customer',
-                                items: data.items || [],
-                                subtotal: Number(data.subtotal) || 0,
-                                total: Number(data.total) || 0,
-                                timestamp: data.timestamp || data.created_at || new Date().toISOString(),
-                                status: data.status || 'paid',
-                                firebaseId: doc.id
-                            };
-                            firebaseOrders.push(order);
-                        });
+            const hasData = firebaseOrders.length > 0;
+            setHasFirebaseData(hasData);
 
-                        const hasData = firebaseOrders.length > 0;
-                        setHasFirebaseData(hasData);
+            const paidOrders = firebaseOrders.filter(order => order.status === 'paid');
 
-                        const paidOrders = firebaseOrders.filter(order => order.status === 'paid');
+            setOrders(paidOrders);
+            processSalesData(paidOrders);
+            calculateTodayTotal(paidOrders);
+            setLastUpdate(new Date().toLocaleTimeString());
+        }, (error) => {
+            console.log('❌ Real-time sales listener error:', error);
+        });
 
-                        setOrders(paidOrders);
-                        processSalesData(paidOrders);
-                        calculateTodayTotal(paidOrders);
-                        setLastUpdate(new Date().toLocaleTimeString());
-                    });
-
-                    return () => unsubscribe();
-                } else {
-                    loadOrders();
-                }
-            } catch (error) {
-                loadOrders();
-            }
-        };
-
-        setupRealTimeSalesListener();
+        return () => unsubscribe();
     }, []);
 
     // Real-time Firebase listener for expenses
     useEffect(() => {
-        const setupRealTimeExpensesListener = async () => {
-            try {
-                const connectionMode = await getConnectionMode();
+        const expensesCollection = collection(db, 'expenses');
+        const expensesQuery = query(
+            expensesCollection,
+            orderBy('timestamp', 'desc')
+        );
 
-                if (connectionMode === 'online') {
-                    const expensesCollection = collection(db, 'expenses');
-                    const expensesQuery = query(
-                        expensesCollection,
-                        orderBy('timestamp', 'desc')
-                    );
+        const unsubscribe = onSnapshot(expensesQuery, (snapshot) => {
+            const expensesData: ExpenseDocument[] = snapshot.docs.map(doc => {
+                const data = doc.data();
+                return {
+                    id: doc.id,
+                    expenses: data.expenses || [],
+                    total: data.total || 0,
+                    timestamp: data.timestamp,
+                    createdAt: data.timestamp?.toDate?.()?.toISOString() || new Date().toISOString()
+                };
+            });
 
-                    const unsubscribe = onSnapshot(expensesQuery, (snapshot) => {
-                        const expensesData: ExpenseDocument[] = snapshot.docs.map(doc => {
-                            const data = doc.data();
-                            return {
-                                id: doc.id,
-                                expenses: data.expenses || [],
-                                total: data.total || 0,
-                                timestamp: data.timestamp,
-                                createdAt: data.timestamp?.toDate?.()?.toISOString() || new Date().toISOString()
-                            };
-                        });
+            setAllExpenses(expensesData);
+        }, (error) => {
+            console.log('❌ Real-time expenses listener error:', error);
+        });
 
-                        setAllExpenses(expensesData);
-                    });
-
-                    return () => unsubscribe();
-                }
-            } catch (error) {
-                console.log('❌ Real-time expenses listener error:', error);
-            }
-        };
-
-        setupRealTimeExpensesListener();
+        return () => unsubscribe();
     }, []);
 
     // Check Bluetooth connection status
     useEffect(() => {
         const checkBluetoothConnection = async () => {
             try {
+                const { OfflineSyncService } = await import('@/lib/offline-sync');
                 const syncService = OfflineSyncService.getInstance();
                 const bluetoothInfo = await syncService.getItem('bluetoothConnection');
 
@@ -418,47 +386,29 @@ export default function SalesExpenseScreen() {
         return () => clearInterval(intervalId);
     }, []);
 
-    const getConnectionMode = async (): Promise<'online' | 'offline'> => {
-        try {
-            const mode = await NetworkScanner.getApiBaseUrl();
-            const isOnline = mode === 'online';
-            setIsOnlineMode(isOnline);
-            return mode;
-        } catch (error) {
-            setIsOnlineMode(false);
-            return 'offline';
-        }
-    };
-
     const loadAllExpenses = async () => {
         setLoadingExpenses(true);
         try {
-            const connectionMode = await getConnectionMode();
+            const expensesCollection = collection(db, 'expenses');
+            const expensesQuery = query(
+                expensesCollection,
+                orderBy('timestamp', 'desc')
+            );
 
-            if (connectionMode === 'offline') {
-                setAllExpenses([]);
-            } else {
-                const expensesCollection = collection(db, 'expenses');
-                const expensesQuery = query(
-                    expensesCollection,
-                    orderBy('timestamp', 'desc')
-                );
+            const expensesSnapshot = await getDocs(expensesQuery);
 
-                const expensesSnapshot = await getDocs(expensesQuery);
+            const expensesData: ExpenseDocument[] = expensesSnapshot.docs.map(doc => {
+                const data = doc.data();
+                return {
+                    id: doc.id,
+                    expenses: data.expenses || [],
+                    total: data.total || 0,
+                    timestamp: data.timestamp,
+                    createdAt: data.timestamp?.toDate?.()?.toISOString() || new Date().toISOString()
+                };
+            });
 
-                const expensesData: ExpenseDocument[] = expensesSnapshot.docs.map(doc => {
-                    const data = doc.data();
-                    return {
-                        id: doc.id,
-                        expenses: data.expenses || [],
-                        total: data.total || 0,
-                        timestamp: data.timestamp,
-                        createdAt: data.timestamp?.toDate?.()?.toISOString() || new Date().toISOString()
-                    };
-                });
-
-                setAllExpenses(expensesData);
-            }
+            setAllExpenses(expensesData);
         } catch (error) {
             Alert.alert('Error', 'Failed to load expenses');
             setAllExpenses([]);
@@ -498,70 +448,43 @@ export default function SalesExpenseScreen() {
     const loadOrders = async () => {
         setLoading(true);
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
+            const ordersCollection = collection(db, 'orders');
+            const ordersQuery = query(
+                ordersCollection,
+                orderBy('timestamp', 'desc')
+            );
 
-            let allOrders: OrderData[] = [];
+            const ordersSnapshot = await getDocs(ordersQuery);
 
-            if (connectionMode === 'offline') {
-                const localOrders = await syncService.getPendingReceipts();
-                allOrders = localOrders.filter(order => order.status === 'paid');
-                setHasFirebaseData(false);
-            } else {
-                try {
-                    const ordersCollection = collection(db, 'orders');
-                    const ordersQuery = query(
-                        ordersCollection,
-                        orderBy('timestamp', 'desc')
-                    );
+            const firebaseOrders: OrderData[] = ordersSnapshot.docs.map(doc => {
+                const data = doc.data();
+                return {
+                    orderId: data.orderId || doc.id,
+                    customerName: data.customerName || 'Unknown Customer',
+                    items: data.items || [],
+                    subtotal: Number(data.subtotal) || 0,
+                    total: Number(data.total) || 0,
+                    timestamp: data.timestamp || data.created_at || new Date().toISOString(),
+                    status: data.status || 'paid',
+                    firebaseId: doc.id
+                };
+            });
 
-                    const ordersSnapshot = await getDocs(ordersQuery);
+            setHasFirebaseData(firebaseOrders.length > 0);
 
-                    const firebaseOrders: OrderData[] = ordersSnapshot.docs.map(doc => {
-                        const data = doc.data();
-                        return {
-                            orderId: data.orderId || doc.id,
-                            customerName: data.customerName || 'Unknown Customer',
-                            items: data.items || [],
-                            subtotal: Number(data.subtotal) || 0,
-                            total: Number(data.total) || 0,
-                            timestamp: data.timestamp || data.created_at || new Date().toISOString(),
-                            status: data.status || 'paid',
-                            firebaseId: doc.id
-                        };
-                    });
+            const paidOrders = firebaseOrders.filter(order => order.status === 'paid');
 
-                    setHasFirebaseData(firebaseOrders.length > 0);
-                    allOrders = firebaseOrders.filter(order => order.status === 'paid');
-
-                } catch (firebaseError) {
-                    const localOrders = await syncService.getPendingReceipts();
-                    allOrders = localOrders.filter(order => order.status === 'paid');
-                    setHasFirebaseData(false);
-                }
-            }
-
-            allOrders.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-            setOrders(allOrders);
-            processSalesData(allOrders);
-            calculateTodayTotal(allOrders);
+            paidOrders.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+            setOrders(paidOrders);
+            processSalesData(paidOrders);
+            calculateTodayTotal(paidOrders);
             setLastUpdate(new Date().toLocaleTimeString());
 
         } catch (error) {
-            try {
-                const syncService = OfflineSyncService.getInstance();
-                const localOrders = await syncService.getPendingReceipts();
-                const filteredOrders = localOrders.filter(order => order.status === 'paid');
-                filteredOrders.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-                setOrders(filteredOrders);
-                processSalesData(filteredOrders);
-                calculateTodayTotal(filteredOrders);
-                setLastUpdate(new Date().toLocaleTimeString());
-                setHasFirebaseData(false);
-            } catch (fallbackError) {
-                setOrders([]);
-                setHasFirebaseData(false);
-            }
+            console.log('❌ Failed to load orders:', error);
+            setOrders([]);
+            setHasFirebaseData(false);
+            Alert.alert('Error', 'Failed to load orders from Firebase. Please check your internet connection.');
         } finally {
             setLoading(false);
         }
@@ -569,15 +492,11 @@ export default function SalesExpenseScreen() {
 
     const checkFirebaseData = async () => {
         try {
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'online') {
-                setCheckingFirebase(true);
-                const ordersCollection = collection(db, 'orders');
-                const snapshot = await getDocs(ordersCollection);
-                const hasData = !snapshot.empty;
-                setHasFirebaseData(hasData);
-            }
+            setCheckingFirebase(true);
+            const ordersCollection = collection(db, 'orders');
+            const snapshot = await getDocs(ordersCollection);
+            const hasData = !snapshot.empty;
+            setHasFirebaseData(hasData);
         } catch (error) {
             setHasFirebaseData(false);
         } finally {
@@ -617,9 +536,9 @@ export default function SalesExpenseScreen() {
         filteredOrders.forEach(order => {
             const date = new Date(order.timestamp);
             const hours = date.getHours();
-            
+
             let period: 'Morning' | 'Afternoon';
-            
+
             if (hours >= 6 && hours <= 12) {
                 period = 'Morning';
             } else if (hours >= 13 && hours <= 20) {
@@ -669,11 +588,6 @@ export default function SalesExpenseScreen() {
             return;
         }
 
-        if (!isOnlineMode) {
-            Alert.alert('Offline Mode', 'Cannot save expenses while offline. Please connect to internet.');
-            return;
-        }
-
         setSavingExpense(true);
         try {
             const expenseEntries: ExpenseEntry[] = validRows.map(row => ({
@@ -697,7 +611,7 @@ export default function SalesExpenseScreen() {
             setModalVisible(false);
 
         } catch (error) {
-            Alert.alert('Error', 'Failed to save expenses. Please try again.');
+            Alert.alert('Error', 'Failed to save expenses. Please check your internet connection and try again.');
         } finally {
             setSavingExpense(false);
         }
@@ -722,36 +636,36 @@ export default function SalesExpenseScreen() {
 
     const generateExpensesCSV = (expenses: ExpenseDocument[]): string => {
         const generatedDate = new Date().toLocaleString();
-        
+
         let csvContent = `EXPENSES REPORT\n`;
         csvContent += `Generated on: ${generatedDate}\n`;
         csvContent += `==================================================\n\n`;
-        
+
         let grandTotal = 0;
         let totalItems = 0;
-        
+
         expenses.forEach((expenseDoc, docIndex) => {
             const batchNumber = docIndex + 1;
-            const batchDate = expenseDoc.createdAt ? 
+            const batchDate = expenseDoc.createdAt ?
                 new Date(expenseDoc.createdAt).toLocaleString() : 'Unknown Date';
-            
+
             csvContent += `BATCH ${batchNumber}\n`;
             csvContent += `Date: ${batchDate}\n`;
             csvContent += `----------------------------------------\n`;
             csvContent += `Item,Cost\n`;
-            
+
             expenseDoc.expenses.forEach((expense) => {
                 const description = expense.description.replace(/,/g, ' ');
                 const cost = `₱${expense.cost.toFixed(2)}`;
                 csvContent += `${description},${cost}\n`;
                 totalItems++;
             });
-            
+
             csvContent += `----------------------------------------\n`;
             csvContent += `Batch Total:,₱${expenseDoc.total.toFixed(2)}\n\n`;
             grandTotal += expenseDoc.total;
         });
-        
+
         csvContent += `==================================================\n`;
         csvContent += `GRAND TOTAL:,₱${grandTotal.toFixed(2)}\n`;
         csvContent += `Total Batches:,${expenses.length}\n`;
@@ -759,19 +673,19 @@ export default function SalesExpenseScreen() {
         csvContent += `==================================================\n`;
         csvContent += `Export Date:,${new Date().toLocaleString()}\n`;
         csvContent += `Generated By:,KapeSpot POS\n`;
-        
+
         return csvContent;
     };
-    
+
     const downloadFileNow = async (filePath: string, fileName: string) => {
         try {
             const exists = await ReactNativeBlobUtil.fs.exists(filePath);
-            
+
             if (!exists) {
                 Alert.alert('Error', 'File not found. Please export again.');
                 return;
             }
-            
+
             if (Platform.OS === 'android') {
                 await ReactNativeBlobUtil.android.addCompleteDownload({
                     title: fileName,
@@ -780,7 +694,7 @@ export default function SalesExpenseScreen() {
                     path: filePath,
                     showNotification: true,
                 });
-                
+
                 Alert.alert(
                     '✅ Download Complete!',
                     `File saved to:\n📂 ${filePath}\n\nCheck your File Manager or Downloads app.`,
@@ -793,24 +707,24 @@ export default function SalesExpenseScreen() {
                     UTI: 'public.comma-separated-values-text'
                 });
             }
-            
+
         } catch (error: any) {
             Alert.alert('Download Failed', error?.message || 'Unable to download file');
         }
     };
-    
+
     const exportExpensesToCSV = async () => {
         if (allExpenses.length === 0) {
             Alert.alert('No Data', 'There are no expenses to export.');
             return;
         }
-        
+
         setExportingExpenses(true);
-        
+
         try {
             if (Platform.OS === 'android') {
                 const androidVersion = parseInt(String(Platform.Version), 10);
-                
+
                 if (androidVersion < 29) {
                     const granted = await PermissionsAndroid.request(
                         PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
@@ -828,19 +742,19 @@ export default function SalesExpenseScreen() {
                     }
                 }
             }
-            
+
             const csvContent = generateExpensesCSV(allExpenses);
             const timestamp = new Date().toISOString().split('T')[0];
             const fileName = `KapeSpot_Expenses_Report_${timestamp}.csv`;
-            
+
             let filePath = '';
-            
+
             if (Platform.OS === 'android') {
                 const possiblePaths = [
                     '/storage/Download',
                     ReactNativeBlobUtil.fs.dirs.DownloadDir,
                 ];
-                
+
                 let workingPath = '';
                 for (const path of possiblePaths) {
                     try {
@@ -851,32 +765,32 @@ export default function SalesExpenseScreen() {
                         }
                     } catch (e) {}
                 }
-                
+
                 if (!workingPath) {
                     workingPath = '/storage/Download';
                     try {
                         await ReactNativeBlobUtil.fs.mkdir(workingPath);
                     } catch (e) {}
                 }
-                
+
                 filePath = `${workingPath}/${fileName}`;
             } else {
                 const dirs = ReactNativeBlobUtil.fs.dirs;
                 filePath = `${dirs.DocumentDir}/${fileName}`;
             }
-            
+
             await ReactNativeBlobUtil.fs.writeFile(filePath, csvContent, 'utf8');
-            
+
             const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
-            
+
             if (!fileExists) {
                 throw new Error('File save failed - file not found after write');
             }
-            
+
             const grandTotal = getAllExpensesTotal();
             const totalBatches = allExpenses.length;
             const totalItems = allExpenses.reduce((total, doc) => total + doc.expenses.length, 0);
-            
+
             Alert.alert(
                 '✅ Export Successful!',
                 `📊 ${totalBatches} batches\n📝 ${totalItems} items\n💰 ₱${grandTotal.toFixed(2)}\n\n📄 ${fileName}\n📂 storage/Download/`,
@@ -891,7 +805,7 @@ export default function SalesExpenseScreen() {
                     }
                 ]
             );
-            
+
         } catch (error: any) {
             Alert.alert('Export Failed', error?.message || 'Unknown error occurred');
         } finally {
@@ -1040,6 +954,7 @@ Thank you!
                 throw new Error('Bluetooth is not connected. Please connect to printer first.');
             }
 
+            const { OfflineSyncService } = await import('@/lib/offline-sync');
             const syncService = OfflineSyncService.getInstance();
             const bluetoothService = await syncService.getItem('bluetoothService');
 
@@ -1139,11 +1054,6 @@ Thank you!
 
     const deleteExpenseBatch = async (expenseId: string) => {
         try {
-            if (!isOnlineMode) {
-                Alert.alert('Offline Mode', 'Cannot delete expenses while offline. Please connect to internet.');
-                return;
-            }
-
             Alert.alert(
                 'Delete Expense Batch',
                 'Are you sure you want to delete this expense batch?',
@@ -1171,11 +1081,6 @@ Thank you!
 
     const deleteAllExpenses = async () => {
         try {
-            if (!isOnlineMode) {
-                Alert.alert('Offline Mode', 'Cannot delete expenses while offline. Please connect to internet.');
-                return;
-            }
-
             if (allExpenses.length === 0) {
                 Alert.alert('No Data', 'There are no expenses to delete.');
                 return;
@@ -1454,7 +1359,7 @@ Thank you!
 
                         {/* Charts Section - Side by Side (Clickable) */}
                         <ThemedView style={styles.chartsRow}>
-                            <TouchableOpacity 
+                            <TouchableOpacity
                                 style={styles.chartSection}
                                 onPress={() => setExpandedChart('sales')}
                                 activeOpacity={0.7}
@@ -1480,7 +1385,7 @@ Thank you!
                                 )}
                             </TouchableOpacity>
 
-                            <TouchableOpacity 
+                            <TouchableOpacity
                                 style={styles.chartSection}
                                 onPress={() => setExpandedChart('orders')}
                                 activeOpacity={0.7}
@@ -1536,7 +1441,7 @@ Thank you!
                             <ThemedText style={styles.expandedModalTitle}>
                                 {expandedChart === 'sales' ? 'Sales Trend' : 'Orders Trend'}
                             </ThemedText>
-                            <TouchableOpacity 
+                            <TouchableOpacity
                                 style={styles.expandedCloseButton}
                                 onPress={() => setExpandedChart(null)}
                             >
@@ -1553,8 +1458,8 @@ Thank you!
                         <ThemedView style={styles.expandedChartContainer}>
                             {salesData.length > 0 ? (
                                 <SimpleBarChart
-                                    data={expandedChart === 'sales' 
-                                        ? salesData.map(item => item.sales) 
+                                    data={expandedChart === 'sales'
+                                        ? salesData.map(item => item.sales)
                                         : salesData.map(item => item.orders)}
                                     labels={salesData.map(item => item.date)}
                                     color="#854442"
@@ -1573,21 +1478,21 @@ Thank you!
                         {salesData.length > 0 && (
                             <ThemedView style={styles.expandedBreakdown}>
                                 <ThemedText style={styles.expandedBreakdownTitle}>Breakdown</ThemedText>
-                                
+
                                 {salesData.map((item, index) => (
                                     <ThemedView key={index} style={styles.expandedBreakdownRow}>
                                         <ThemedView style={styles.expandedBreakdownLabelContainer}>
-                                            <Feather 
-                                                name={item.date === 'Morning' ? 'sunrise' : 'sunset'} 
-                                                size={16} 
-                                                color="#874E3B" 
+                                            <Feather
+                                                name={item.date === 'Morning' ? 'sunrise' : 'sunset'}
+                                                size={16}
+                                                color="#874E3B"
                                             />
                                             <ThemedText style={styles.expandedBreakdownLabel}>
                                                 {item.date}
                                             </ThemedText>
                                         </ThemedView>
                                         <ThemedText style={styles.expandedBreakdownValue}>
-                                            {expandedChart === 'sales' 
+                                            {expandedChart === 'sales'
                                                 ? `₱${item.sales.toFixed(2)}`
                                                 : `${item.orders} orders`}
                                         </ThemedText>
@@ -1597,7 +1502,7 @@ Thank you!
                         )}
 
                         {/* Close Button */}
-                        <TouchableOpacity 
+                        <TouchableOpacity
                             style={styles.expandedModalCloseButton}
                             onPress={() => setExpandedChart(null)}
                         >
@@ -1769,23 +1674,6 @@ const styles = StyleSheet.create({
         fontWeight: 'bold',
         color: '#FFFEEA',
         fontFamily: 'LobsterTwoRegular',
-    },
-    todayOnlyBadge: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'center',
-        gap: 6,
-        backgroundColor: '#874E3B',
-        paddingVertical: 6,
-        paddingHorizontal: 12,
-        borderRadius: 20,
-        alignSelf: 'center',
-    },
-    todayOnlyBadgeText: {
-        fontSize: 11,
-        fontWeight: 'bold',
-        color: '#FFFEEA',
-        letterSpacing: 0.5,
     },
     printerButton: {
         width: 35,
@@ -2118,7 +2006,7 @@ const styles = StyleSheet.create({
         textAlign: 'center',
         lineHeight: 14,
         minHeight: 28,
-        paddingHorizontal: 2, 
+        paddingHorizontal: 2,
     },
     chartsRow: {
         flexDirection: 'row',
@@ -2153,7 +2041,7 @@ const styles = StyleSheet.create({
         color: '#854442',
         textAlign: 'center',
         lineHeight: 14,
-        minHeight: 28,     
+        minHeight: 28,
         paddingHorizontal: 2,
     },
     expandIcon: {

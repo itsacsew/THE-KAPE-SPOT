@@ -18,10 +18,8 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Feather } from "@expo/vector-icons";
 import Navbar from '@/components/Navbar';
-import { NetworkScanner } from '@/lib/network-scanner';
 import { useFocusEffect } from '@react-navigation/native';
 import React from 'react';
-import { OfflineSyncService } from '@/lib/offline-sync';
 import {
     getFirestore,
     collection,
@@ -68,8 +66,6 @@ interface MenuItem {
     stocks: number;
     sales: number;
     status: boolean;
-    isOffline?: boolean;
-    firebaseId?: string;
 }
 
 interface CupItem {
@@ -78,8 +74,6 @@ interface CupItem {
     stocks: number;
     size?: string;
     status?: boolean;
-    isOffline?: boolean;
-    firebaseId?: string;
 }
 
 interface PackageItem {
@@ -88,8 +82,6 @@ interface PackageItem {
     category: string;
     stocks: number;
     items?: any[];
-    isOffline?: boolean;
-    firebaseId?: string;
 }
 
 interface OrderData {
@@ -123,11 +115,10 @@ interface GroupedLogItem {
 type PreviewType = 'food' | 'cups' | 'stocks' | 'log' | null;
 
 export default function OthersScreen() {
-    const [isOnlineMode, setIsOnlineMode] = useState<boolean>(false);
     const [isBluetoothConnected, setIsBluetoothConnected] = useState<boolean>(false);
     const [bluetoothDeviceName, setBluetoothDeviceName] = useState<string>('');
     const [bluetoothConnection, setBluetoothConnection] = useState<BluetoothConnection | null>(null);
-    
+
     // Expenses Modal
     const [expensesModalVisible, setExpensesModalVisible] = useState(false);
     const [allExpenses, setAllExpenses] = useState<ExpenseDocument[]>([]);
@@ -141,6 +132,8 @@ export default function OthersScreen() {
     // Printing states
     const [isPrinting, setIsPrinting] = useState(false);
     const [isExporting, setIsExporting] = useState(false);
+    // ✅ Separate state for expenses CSV export (modal-specific)
+    const [exportingExpenses, setExportingExpenses] = useState(false);
 
     // Preview Modal states
     const [previewModalVisible, setPreviewModalVisible] = useState(false);
@@ -154,17 +147,31 @@ export default function OthersScreen() {
 
     const db = getFirestore(app);
 
-    // Check Bluetooth connection status
+    // ==========================================
+    // ✅ Check Bluetooth connection directly from BLE native module
+    // ==========================================
     useEffect(() => {
         const checkBluetoothConnection = async () => {
             try {
-                const syncService = OfflineSyncService.getInstance();
-                const bluetoothInfo = await syncService.getItem('bluetoothConnection');
+                try {
+                    await BleManager.checkState();
+                } catch {
+                    await BleManager.start({ showAlert: false });
+                }
 
-                if (bluetoothInfo) {
-                    const connectionData: BluetoothConnection = JSON.parse(bluetoothInfo);
-                    setIsBluetoothConnected(connectionData.connected || false);
-                    setBluetoothDeviceName(connectionData.deviceName || 'Bluetooth Device');
+                const connected: any[] = await BleManager.getConnectedPeripherals([]);
+
+                if (connected && connected.length > 0) {
+                    const dev = connected[0];
+                    const connectionData: BluetoothConnection = {
+                        connected: true,
+                        deviceName: dev.name || 'Bluetooth Device',
+                        peripheralId: dev.id || '',
+                        serviceId: '',
+                        connectedAt: new Date().toISOString(),
+                    };
+                    setIsBluetoothConnected(true);
+                    setBluetoothDeviceName(connectionData.deviceName);
                     setBluetoothConnection(connectionData);
                 } else {
                     setIsBluetoothConnected(false);
@@ -184,60 +191,42 @@ export default function OthersScreen() {
         return () => clearInterval(intervalId);
     }, []);
 
-    const getConnectionMode = async (): Promise<'online' | 'offline'> => {
-        try {
-            const mode = await NetworkScanner.getApiBaseUrl();
-            const isOnline = mode === 'online';
-            setIsOnlineMode(isOnline);
-            return mode;
-        } catch (error) {
-            setIsOnlineMode(false);
-            return 'offline';
-        }
-    };
-
     useFocusEffect(
         React.useCallback(() => {
             loadAllExpenses();
             loadLogOrders();
-            getConnectionMode();
         }, [])
     );
 
     // ==========================================
-    // EXPENSES FUNCTIONS
+    // EXPENSES FUNCTIONS (Firebase only)
     // ==========================================
     const loadAllExpenses = async () => {
         setLoadingExpenses(true);
         try {
-            const connectionMode = await getConnectionMode();
+            const expensesCollection = collection(db, 'expenses');
+            const expensesQuery = query(
+                expensesCollection,
+                orderBy('timestamp', 'desc')
+            );
 
-            if (connectionMode === 'offline') {
-                setAllExpenses([]);
-            } else {
-                const expensesCollection = collection(db, 'expenses');
-                const expensesQuery = query(
-                    expensesCollection,
-                    orderBy('timestamp', 'desc')
-                );
+            const expensesSnapshot = await getDocs(expensesQuery);
 
-                const expensesSnapshot = await getDocs(expensesQuery);
+            const expensesData: ExpenseDocument[] = expensesSnapshot.docs.map(docSnap => {
+                const data = docSnap.data();
+                return {
+                    id: docSnap.id,
+                    expenses: data.expenses || [],
+                    total: data.total || 0,
+                    timestamp: data.timestamp,
+                    createdAt: data.timestamp?.toDate?.()?.toISOString() || new Date().toISOString()
+                };
+            });
 
-                const expensesData: ExpenseDocument[] = expensesSnapshot.docs.map(doc => {
-                    const data = doc.data();
-                    return {
-                        id: doc.id,
-                        expenses: data.expenses || [],
-                        total: data.total || 0,
-                        timestamp: data.timestamp,
-                        createdAt: data.timestamp?.toDate?.()?.toISOString() || new Date().toISOString()
-                    };
-                });
-
-                setAllExpenses(expensesData);
-            }
+            setAllExpenses(expensesData);
         } catch (error) {
             console.error('❌ Error loading expenses:', error);
+            Alert.alert('Error', 'Failed to load expenses from Firebase.');
             setAllExpenses([]);
         } finally {
             setLoadingExpenses(false);
@@ -255,6 +244,229 @@ export default function OthersScreen() {
 
     const getAllExpensesTotal = () => {
         return allExpenses.reduce((total, doc) => total + doc.total, 0);
+    };
+
+    // ==========================================
+    // ✅ DELETE ALL EXPENSES
+    // ==========================================
+    const deleteAllExpenses = () => {
+        if (allExpenses.length === 0) {
+            Alert.alert('No Data', 'There are no expenses to delete.');
+            return;
+        }
+
+        Alert.alert(
+            'Delete All Expenses',
+            `Are you sure you want to delete ALL ${allExpenses.length} expense batch(es) from Firebase? This action cannot be undone.`,
+            [
+                { text: 'Cancel', style: 'cancel' },
+                {
+                    text: 'Delete All',
+                    style: 'destructive',
+                    onPress: async () => {
+                        try {
+                            const expensesCollection = collection(db, 'expenses');
+                            const snapshot = await getDocs(expensesCollection);
+
+                            let deletedCount = 0;
+                            const deletePromises = snapshot.docs.map(async (document) => {
+                                await deleteDoc(doc(db, 'expenses', document.id));
+                                deletedCount++;
+                            });
+                            await Promise.all(deletePromises);
+
+                            setAllExpenses([]);
+                            Alert.alert('Success', `Deleted ${deletedCount} expense batch(es) from Firebase.`);
+                        } catch (error) {
+                            console.error('❌ Error deleting expenses:', error);
+                            Alert.alert('Error', 'Failed to delete expenses.');
+                        }
+                    }
+                }
+            ]
+        );
+    };
+
+    // ==========================================
+    // ✅ EXPORT ALL EXPENSES TO CSV
+    // ==========================================
+    const generateExpensesCSV = (expenses: ExpenseDocument[]): string => {
+        const generatedDate = new Date().toLocaleString();
+
+        let csvContent = `EXPENSES REPORT\n`;
+        csvContent += `Generated on: ${generatedDate}\n`;
+        csvContent += `==================================================\n\n`;
+
+        let grandTotal = 0;
+        let totalItems = 0;
+
+        expenses.forEach((expenseDoc, docIndex) => {
+            const batchNumber = docIndex + 1;
+            const batchDate = expenseDoc.createdAt ?
+                new Date(expenseDoc.createdAt).toLocaleString() : 'Unknown Date';
+
+            csvContent += `BATCH ${batchNumber}\n`;
+            csvContent += `Date: ${batchDate}\n`;
+            csvContent += `----------------------------------------\n`;
+            csvContent += `Item,Cost\n`;
+
+            expenseDoc.expenses.forEach((expense) => {
+                const description = expense.description.replace(/,/g, ' ');
+                const cost = `₱${expense.cost.toFixed(2)}`;
+                csvContent += `${description},${cost}\n`;
+                totalItems++;
+            });
+
+            csvContent += `----------------------------------------\n`;
+            csvContent += `Batch Total:,₱${expenseDoc.total.toFixed(2)}\n\n`;
+            grandTotal += expenseDoc.total;
+        });
+
+        csvContent += `==================================================\n`;
+        csvContent += `GRAND TOTAL:,₱${grandTotal.toFixed(2)}\n`;
+        csvContent += `Total Batches:,${expenses.length}\n`;
+        csvContent += `Total Items:,${totalItems}\n`;
+        csvContent += `==================================================\n`;
+        csvContent += `Export Date:,${new Date().toLocaleString()}\n`;
+        csvContent += `Generated By:,KapeSpot POS\n`;
+
+        return csvContent;
+    };
+
+    const downloadFileNow = async (filePath: string, fileName: string) => {
+        try {
+            const exists = await ReactNativeBlobUtil.fs.exists(filePath);
+
+            if (!exists) {
+                Alert.alert('Error', 'File not found. Please export again.');
+                return;
+            }
+
+            if (Platform.OS === 'android') {
+                await ReactNativeBlobUtil.android.addCompleteDownload({
+                    title: fileName,
+                    description: 'KapeSpot Expenses Report',
+                    mime: 'text/csv',
+                    path: filePath,
+                    showNotification: true,
+                });
+
+                Alert.alert(
+                    '✅ Download Complete!',
+                    `File saved to:\n📂 ${filePath}\n\nCheck your File Manager or Downloads app.`,
+                    [{ text: 'OK' }]
+                );
+            } else {
+                await Sharing.shareAsync(filePath, {
+                    mimeType: 'text/csv',
+                    dialogTitle: 'Save CSV Report',
+                    UTI: 'public.comma-separated-values-text'
+                });
+            }
+
+        } catch (error: any) {
+            Alert.alert('Download Failed', error?.message || 'Unable to download file');
+        }
+    };
+
+    const exportExpensesToCSV = async () => {
+        if (allExpenses.length === 0) {
+            Alert.alert('No Data', 'There are no expenses to export.');
+            return;
+        }
+
+        setExportingExpenses(true);
+
+        try {
+            if (Platform.OS === 'android') {
+                const androidVersion = parseInt(String(Platform.Version), 10);
+
+                if (androidVersion < 29) {
+                    const granted = await PermissionsAndroid.request(
+                        PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
+                        {
+                            title: 'Storage Permission',
+                            message: 'App needs permission to save CSV files to Downloads folder',
+                            buttonPositive: 'OK',
+                            buttonNegative: 'Cancel',
+                        }
+                    );
+                    if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+                        Alert.alert('Permission Denied', 'Cannot save file without storage permission.');
+                        setExportingExpenses(false);
+                        return;
+                    }
+                }
+            }
+
+            const csvContent = generateExpensesCSV(allExpenses);
+            const timestamp = new Date().toISOString().split('T')[0];
+            const fileName = `KapeSpot_Expenses_Report_${timestamp}.csv`;
+
+            let filePath = '';
+
+            if (Platform.OS === 'android') {
+                const possiblePaths = [
+                    '/storage/Download',
+                    ReactNativeBlobUtil.fs.dirs.DownloadDir,
+                ];
+
+                let workingPath = '';
+                for (const path of possiblePaths) {
+                    try {
+                        const folderExists = await ReactNativeBlobUtil.fs.exists(path);
+                        if (folderExists) {
+                            workingPath = path;
+                            break;
+                        }
+                    } catch (e) {}
+                }
+
+                if (!workingPath) {
+                    workingPath = '/storage/Download';
+                    try {
+                        await ReactNativeBlobUtil.fs.mkdir(workingPath);
+                    } catch (e) {}
+                }
+
+                filePath = `${workingPath}/${fileName}`;
+            } else {
+                const dirs = ReactNativeBlobUtil.fs.dirs;
+                filePath = `${dirs.DocumentDir}/${fileName}`;
+            }
+
+            await ReactNativeBlobUtil.fs.writeFile(filePath, csvContent, 'utf8');
+
+            const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
+
+            if (!fileExists) {
+                throw new Error('File save failed - file not found after write');
+            }
+
+            const grandTotal = getAllExpensesTotal();
+            const totalBatches = allExpenses.length;
+            const totalItems = allExpenses.reduce((total, doc) => total + doc.expenses.length, 0);
+
+            Alert.alert(
+                '✅ Export Successful!',
+                `📊 ${totalBatches} batches\n📝 ${totalItems} items\n💰 ₱${grandTotal.toFixed(2)}\n\n📄 ${fileName}\n📂 storage/Download/`,
+                [
+                    {
+                        text: '💾 DOWNLOAD FILE',
+                        onPress: () => downloadFileNow(filePath, fileName)
+                    },
+                    {
+                        text: 'OK',
+                        style: 'default'
+                    }
+                ]
+            );
+
+        } catch (error: any) {
+            Alert.alert('Export Failed', error?.message || 'Unknown error occurred');
+        } finally {
+            setExportingExpenses(false);
+        }
     };
 
     // ==========================================
@@ -304,11 +516,6 @@ export default function OthersScreen() {
             return;
         }
 
-        if (!isOnlineMode) {
-            Alert.alert('Offline Mode', 'Cannot save expenses while offline. Please connect to internet.');
-            return;
-        }
-
         setSavingExpense(true);
         try {
             const expenseEntries: ExpenseEntry[] = validRows.map(row => ({
@@ -341,45 +548,37 @@ export default function OthersScreen() {
     };
 
     // ==========================================
-    // LOG/ORDER FUNCTIONS
+    // LOG/ORDER FUNCTIONS (Firebase only)
     // ==========================================
     const loadLogOrders = async () => {
         setLoadingLog(true);
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-            let allOrders: OrderData[] = [];
+            const ordersCollection = collection(db, 'orders');
+            const ordersQuery = query(ordersCollection, orderBy('updated_at', 'desc'));
+            const snapshot = await getDocs(ordersQuery);
 
-            if (connectionMode === 'offline') {
-                const localOrders = await syncService.getPendingReceipts();
-                allOrders = localOrders || [];
-            } else {
-                const ordersCollection = collection(db, 'orders');
-                const ordersQuery = query(ordersCollection, orderBy('updated_at', 'desc'));
-                const snapshot = await getDocs(ordersQuery);
-                allOrders = snapshot.docs.map(doc => {
-                    const d = doc.data();
-                    return {
-                        orderId: d.orderId || doc.id,
-                        customerName: d.customerName || 'Unknown',
-                        items: d.items || [],
-                        subtotal: Number(d.subtotal) || 0,
-                        total: Number(d.total) || 0,
-                        timestamp: d.timestamp || d.created_at || new Date().toISOString(),
-                        status: d.status || 'unpaid',
-                        firebaseId: doc.id,
-                        created_at: d.created_at,
-                        updated_at: d.updated_at,
-                        order_type: d.order_type,
-                        notes: d.notes || '',
-                        cups_used: d.cups_used,
-                        paymentMethod: d.payment_method || d.paymentMethod,
-                        cashAmount: d.cash_amount || d.cashAmount,
-                        change: d.change_amount || d.change,
-                        referenceNumber: d.reference_number || d.referenceNumber
-                    };
-                });
-            }
+            const allOrders: OrderData[] = snapshot.docs.map(docSnap => {
+                const d = docSnap.data();
+                return {
+                    orderId: d.orderId || docSnap.id,
+                    customerName: d.customerName || 'Unknown',
+                    items: d.items || [],
+                    subtotal: Number(d.subtotal) || 0,
+                    total: Number(d.total) || 0,
+                    timestamp: d.timestamp || d.created_at || new Date().toISOString(),
+                    status: d.status || 'unpaid',
+                    firebaseId: docSnap.id,
+                    created_at: d.created_at,
+                    updated_at: d.updated_at,
+                    order_type: d.order_type,
+                    notes: d.notes || '',
+                    cups_used: d.cups_used,
+                    paymentMethod: d.payment_method || d.paymentMethod,
+                    cashAmount: d.cash_amount || d.cashAmount,
+                    change: d.change_amount || d.change,
+                    referenceNumber: d.reference_number || d.referenceNumber
+                };
+            });
 
             allOrders.sort((a, b) => {
                 const tA = new Date(a.updated_at || a.timestamp || a.created_at || 0).getTime();
@@ -390,6 +589,7 @@ export default function OthersScreen() {
             setLogOrders(allOrders);
         } catch (error) {
             console.error('❌ Error loading log orders:', error);
+            Alert.alert('Error', 'Failed to load orders from Firebase.');
             setLogOrders([]);
         } finally {
             setLoadingLog(false);
@@ -399,7 +599,7 @@ export default function OthersScreen() {
     const deleteAllLogOrders = async () => {
         Alert.alert(
             'Delete All Orders',
-            'Are you sure you want to delete ALL orders from both Firebase and Local Storage? This action cannot be undone.',
+            'Are you sure you want to delete ALL orders from Firebase? This action cannot be undone.',
             [
                 { text: 'Cancel', style: 'cancel' },
                 {
@@ -407,39 +607,16 @@ export default function OthersScreen() {
                     style: 'destructive',
                     onPress: async () => {
                         try {
-                            const syncService = OfflineSyncService.getInstance();
-                            const connectionMode = await getConnectionMode();
+                            const ordersCollection = collection(db, 'orders');
+                            const snapshot = await getDocs(ordersCollection);
+                            let deletedCount = 0;
+                            const deletePromises = snapshot.docs.map(async (document) => {
+                                await deleteDoc(doc(db, 'orders', document.id));
+                                deletedCount++;
+                            });
+                            await Promise.all(deletePromises);
 
-                            let firebaseDeletedCount = 0;
-                            let localDeletedCount = 0;
-
-                            if (connectionMode === 'online') {
-                                try {
-                                    const ordersCollection = collection(db, 'orders');
-                                    const snapshot = await getDocs(ordersCollection);
-                                    const deletePromises = snapshot.docs.map(async (document) => {
-                                        await deleteDoc(doc(db, 'orders', document.id));
-                                        firebaseDeletedCount++;
-                                    });
-                                    await Promise.all(deletePromises);
-                                } catch (fbErr) {
-                                    console.error('❌ Firebase delete error:', fbErr);
-                                }
-                            }
-
-                            try {
-                                const localOrders = await syncService.getPendingReceipts();
-                                localDeletedCount = localOrders.length;
-                                await syncService.setItem('pendingReceipts', JSON.stringify([]));
-                            } catch (localErr) {
-                                console.error('❌ Local delete error:', localErr);
-                            }
-
-                            Alert.alert(
-                                'Success',
-                                `Deleted ${firebaseDeletedCount} orders from Firebase and ${localDeletedCount} from Local Storage.`
-                            );
-
+                            Alert.alert('Success', `Deleted ${deletedCount} orders from Firebase.`);
                             setLogOrders([]);
                         } catch (error) {
                             console.error('❌ Error deleting orders:', error);
@@ -453,13 +630,11 @@ export default function OthersScreen() {
 
     // ==========================================
     // GROUPED & SORTED items (DONE orders only)
-    // Merges duplicates + sorts alphabetically — same as log.tsx
     // ==========================================
     const buildGroupedLogItems = (): GroupedLogItem[] => {
         const itemsMap = new Map<string, GroupedLogItem>();
 
         logOrders.forEach(order => {
-            // Only DONE (paid) orders — same rule as log.tsx
             if (order.status !== 'paid') return;
 
             const orderDate = new Date(order.timestamp).toLocaleDateString();
@@ -494,15 +669,13 @@ export default function OthersScreen() {
             });
         });
 
-        // Sort alphabetically (same as log.tsx)
         return Array.from(itemsMap.values()).sort((a, b) =>
             a.name.localeCompare(b.name)
         );
     };
 
     // ==========================================
-    // ✅ UPDATED: Build Log CSV — SAME format as Print/Preview (grouped + sorted)
-    // Format: ITEMS,QNTY,PRICE OF THE ITEM,TOTAL SALES,DATE ORDERED
+    // Build Log CSV — same format as Print/Preview
     // ==========================================
     const buildLogCSV = (): string => {
         const groupedItems = buildGroupedLogItems();
@@ -545,7 +718,6 @@ export default function OthersScreen() {
 
     // ==========================================
     // Build Log Receipt (PRINT & PREVIEW)
-    // Grouped + sorted items — merges duplicates like SIOMAI 1 + SIOMAI 2 = SIOMAI 3
     // ==========================================
     const buildLogReceipt = (): string => {
         const groupedItems = buildGroupedLogItems();
@@ -568,7 +740,6 @@ export default function OthersScreen() {
         let totalQuantity = 0;
 
         groupedItems.forEach((item) => {
-            // Truncate long names to fit 58mm printer width
             let itemName = item.name;
             if (itemName.length > 14) {
                 itemName = itemName.substring(0, 11) + '...';
@@ -595,7 +766,7 @@ export default function OthersScreen() {
     };
 
     // ==========================================
-    // TODAY CONSUMED MAP
+    // TODAY CONSUMED MAP (Firebase only)
     // ==========================================
     const getTodayConsumedMap = async (): Promise<Record<string, number>> => {
         const consumedMap: Record<string, number> = {};
@@ -616,25 +787,12 @@ export default function OthersScreen() {
 
         let allOrders: any[] = [];
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-
-            if (connectionMode === 'online') {
-                const ordersCollection = collection(db, 'orders');
-                const snapshot = await getDocs(ordersCollection);
-                allOrders = snapshot.docs.map(d => ({ ...d.data(), firebaseId: d.id }));
-            } else {
-                const localOrders = await syncService.getPendingReceipts();
-                allOrders = localOrders || [];
-            }
+            const ordersCollection = collection(db, 'orders');
+            const snapshot = await getDocs(ordersCollection);
+            allOrders = snapshot.docs.map(d => ({ ...d.data(), firebaseId: d.id }));
         } catch (err) {
-            try {
-                const syncService = OfflineSyncService.getInstance();
-                const localOrders = await syncService.getPendingReceipts();
-                allOrders = localOrders || [];
-            } catch {
-                allOrders = [];
-            }
+            console.error('❌ Error loading orders for today consumption:', err);
+            allOrders = [];
         }
 
         const paidOrders = allOrders.filter(o => {
@@ -666,27 +824,20 @@ export default function OthersScreen() {
     // BUILD FOOD ITEMS RECEIPT (today's consumption)
     // ==========================================
     const buildFoodItemsReceipt = async (): Promise<string> => {
-        const syncService = OfflineSyncService.getInstance();
         let items: MenuItem[] = [];
-        const connectionMode = await getConnectionMode();
 
-        if (connectionMode === 'online') {
-            const itemsCollection = collection(db, 'items');
-            const itemsSnapshot = await getDocs(itemsCollection);
-            items = itemsSnapshot.docs.map(doc => ({
-                id: doc.id,
-                code: doc.data().code || '',
-                name: doc.data().name || '',
-                price: doc.data().price || 0,
-                category: doc.data().category || 'Uncategorized',
-                stocks: doc.data().stocks || 0,
-                sales: doc.data().sales || 0,
-                status: doc.data().status !== false
-            }));
-        } else {
-            const localItems = await syncService.getItems();
-            items = localItems as MenuItem[];
-        }
+        const itemsCollection = collection(db, 'items');
+        const itemsSnapshot = await getDocs(itemsCollection);
+        items = itemsSnapshot.docs.map(docSnap => ({
+            id: docSnap.id,
+            code: docSnap.data().code || '',
+            name: docSnap.data().name || '',
+            price: docSnap.data().price || 0,
+            category: docSnap.data().category || 'Uncategorized',
+            stocks: docSnap.data().stocks || 0,
+            sales: docSnap.data().sales || 0,
+            status: docSnap.data().status !== false
+        }));
 
         if (items.length === 0) return '';
 
@@ -734,29 +885,22 @@ export default function OthersScreen() {
         return receipt;
     };
 
-    // Build Food CSV (same format as print)
+    // Build Food CSV
     const buildFoodItemsCSV = async (): Promise<string> => {
-        const syncService = OfflineSyncService.getInstance();
         let items: MenuItem[] = [];
-        const connectionMode = await getConnectionMode();
 
-        if (connectionMode === 'online') {
-            const itemsCollection = collection(db, 'items');
-            const snapshot = await getDocs(itemsCollection);
-            items = snapshot.docs.map(doc => ({
-                id: doc.id,
-                code: doc.data().code || '',
-                name: doc.data().name || '',
-                price: doc.data().price || 0,
-                category: doc.data().category || 'Uncategorized',
-                stocks: doc.data().stocks || 0,
-                sales: doc.data().sales || 0,
-                status: doc.data().status !== false
-            }));
-        } else {
-            const localItems = await syncService.getItems();
-            items = localItems as MenuItem[];
-        }
+        const itemsCollection = collection(db, 'items');
+        const snapshot = await getDocs(itemsCollection);
+        items = snapshot.docs.map(docSnap => ({
+            id: docSnap.id,
+            code: docSnap.data().code || '',
+            name: docSnap.data().name || '',
+            price: docSnap.data().price || 0,
+            category: docSnap.data().category || 'Uncategorized',
+            stocks: docSnap.data().stocks || 0,
+            sales: docSnap.data().sales || 0,
+            status: docSnap.data().status !== false
+        }));
 
         const consumedMap = await getTodayConsumedMap();
         const currentDate = new Date().toLocaleDateString();
@@ -789,26 +933,20 @@ export default function OthersScreen() {
     };
 
     // ==========================================
-    // BUILD CUPS RECEIPT
+    // BUILD CUPS RECEIPT (Firebase only)
     // ==========================================
     const buildCupsReceipt = async (): Promise<string> => {
-        const syncService = OfflineSyncService.getInstance();
         let cups: CupItem[] = [];
-        const connectionMode = await getConnectionMode();
 
-        if (connectionMode === 'online') {
-            const cupsCollection = collection(db, 'cups');
-            const snapshot = await getDocs(cupsCollection);
-            cups = snapshot.docs.map(doc => ({
-                id: doc.id,
-                name: doc.data().name || '',
-                size: doc.data().size || '',
-                stocks: doc.data().stocks || 0,
-                status: doc.data().status !== false
-            }));
-        } else {
-            cups = await syncService.getCups();
-        }
+        const cupsCollection = collection(db, 'cups');
+        const snapshot = await getDocs(cupsCollection);
+        cups = snapshot.docs.map(docSnap => ({
+            id: docSnap.id,
+            name: docSnap.data().name || '',
+            size: docSnap.data().size || '',
+            stocks: docSnap.data().stocks || 0,
+            status: docSnap.data().status !== false
+        }));
 
         if (cups.length === 0) return '';
 
@@ -840,23 +978,17 @@ export default function OthersScreen() {
 
     // Build Cups CSV
     const buildCupsCSV = async (): Promise<string> => {
-        const syncService = OfflineSyncService.getInstance();
         let cups: CupItem[] = [];
-        const connectionMode = await getConnectionMode();
 
-        if (connectionMode === 'online') {
-            const cupsCollection = collection(db, 'cups');
-            const snapshot = await getDocs(cupsCollection);
-            cups = snapshot.docs.map(doc => ({
-                id: doc.id,
-                name: doc.data().name || '',
-                size: doc.data().size || '',
-                stocks: doc.data().stocks || 0,
-                status: doc.data().status !== false
-            }));
-        } else {
-            cups = await syncService.getCups();
-        }
+        const cupsCollection = collection(db, 'cups');
+        const snapshot = await getDocs(cupsCollection);
+        cups = snapshot.docs.map(docSnap => ({
+            id: docSnap.id,
+            name: docSnap.data().name || '',
+            size: docSnap.data().size || '',
+            stocks: docSnap.data().stocks || 0,
+            status: docSnap.data().status !== false
+        }));
 
         const currentDate = new Date().toLocaleDateString();
         const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -882,27 +1014,20 @@ export default function OthersScreen() {
     };
 
     // ==========================================
-    // BUILD STOCKS RECEIPT
+    // BUILD STOCKS RECEIPT (Firebase only)
     // ==========================================
     const buildStocksReceipt = async (): Promise<string> => {
-        const syncService = OfflineSyncService.getInstance();
         let packages: PackageItem[] = [];
-        const connectionMode = await getConnectionMode();
 
-        if (connectionMode === 'online') {
-            const packagesCollection = collection(db, 'packages');
-            const snapshot = await getDocs(packagesCollection);
-            packages = snapshot.docs.map(doc => ({
-                id: doc.id,
-                name: doc.data().name || '',
-                category: doc.data().category || 'Uncategorized',
-                stocks: doc.data().stocks || 0,
-                items: doc.data().items || []
-            }));
-        } else {
-            const localPackages = await syncService.getItem('packages');
-            if (localPackages) packages = JSON.parse(localPackages);
-        }
+        const packagesCollection = collection(db, 'packages');
+        const snapshot = await getDocs(packagesCollection);
+        packages = snapshot.docs.map(docSnap => ({
+            id: docSnap.id,
+            name: docSnap.data().name || '',
+            category: docSnap.data().category || 'Uncategorized',
+            stocks: docSnap.data().stocks || 0,
+            items: docSnap.data().items || []
+        }));
 
         if (packages.length === 0) return '';
 
@@ -933,24 +1058,17 @@ export default function OthersScreen() {
 
     // Build Stocks CSV
     const buildStocksCSV = async (): Promise<string> => {
-        const syncService = OfflineSyncService.getInstance();
         let packages: PackageItem[] = [];
-        const connectionMode = await getConnectionMode();
 
-        if (connectionMode === 'online') {
-            const packagesCollection = collection(db, 'packages');
-            const snapshot = await getDocs(packagesCollection);
-            packages = snapshot.docs.map(doc => ({
-                id: doc.id,
-                name: doc.data().name || '',
-                category: doc.data().category || 'Uncategorized',
-                stocks: doc.data().stocks || 0,
-                items: doc.data().items || []
-            }));
-        } else {
-            const localPackages = await syncService.getItem('packages');
-            if (localPackages) packages = JSON.parse(localPackages);
-        }
+        const packagesCollection = collection(db, 'packages');
+        const snapshot = await getDocs(packagesCollection);
+        packages = snapshot.docs.map(docSnap => ({
+            id: docSnap.id,
+            name: docSnap.data().name || '',
+            category: docSnap.data().category || 'Uncategorized',
+            stocks: docSnap.data().stocks || 0,
+            items: docSnap.data().items || []
+        }));
 
         const currentDate = new Date().toLocaleDateString();
         const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -978,7 +1096,7 @@ export default function OthersScreen() {
     };
 
     // ==========================================
-    // EXPORT CSV HELPER (like log.tsx)
+    // EXPORT CSV HELPER
     // ==========================================
     const exportCSVFile = async (csvContent: string, fileName: string) => {
         setIsExporting(true);
@@ -1298,7 +1416,6 @@ export default function OthersScreen() {
         await exportCSVFile(csv, `KapeSpot_Stocks_${ts}.csv`);
     };
 
-    // ✅ Log export — now uses grouped CSV (same format as Print/Preview)
     const exportLog = async () => {
         if (logOrders.length === 0) {
             Alert.alert('No Data', 'There are no orders to export.');
@@ -1310,7 +1427,7 @@ export default function OthersScreen() {
     };
 
     // ==========================================
-    // SHARED PRINT FUNCTION
+    // SHARED PRINT FUNCTION — reads Bluetooth service from Firebase
     // ==========================================
     const sendToBluetoothPrinter = async (data: string) => {
         try {
@@ -1318,12 +1435,25 @@ export default function OthersScreen() {
                 throw new Error('Bluetooth is not connected.');
             }
 
-            const syncService = OfflineSyncService.getInstance();
-            const bluetoothService = await syncService.getItem('bluetoothService');
+            let peripheralId = bluetoothConnection.peripheralId;
+            let serviceId = bluetoothConnection.serviceId;
+            let transfer = '';
 
-            if (!bluetoothService) throw new Error('Bluetooth service not found');
+            try {
+                const btServiceSnap = await getDocs(collection(db, 'bluetoothService'));
+                if (!btServiceSnap.empty) {
+                    const docData = btServiceSnap.docs[0].data();
+                    peripheralId = docData.peripheralId || peripheralId;
+                    serviceId = docData.serviceId || serviceId;
+                    transfer = docData.transfer || '';
+                }
+            } catch (e) {
+                console.log('⚠️ Could not read bluetoothService from Firebase:', e);
+            }
 
-            const { peripheralId, serviceId, transfer } = JSON.parse(bluetoothService);
+            if (!peripheralId || !serviceId || !transfer) {
+                throw new Error('Bluetooth service config missing. Please reconnect the printer in Settings.');
+            }
 
             try { await BleManager.checkState(); }
             catch { await BleManager.start({ showAlert: false }); }
@@ -1769,6 +1899,27 @@ export default function OthersScreen() {
                                     </ThemedText>
                                 </ThemedView>
                                 <ThemedView style={styles.modalHeaderRight}>
+                                    {/* ✅ NEW: Export CSV button */}
+                                    <TouchableOpacity
+                                        style={[
+                                            styles.printButton,
+                                            (allExpenses.length === 0 || exportingExpenses) && styles.printButtonDisabled
+                                        ]}
+                                        onPress={exportExpensesToCSV}
+                                        disabled={allExpenses.length === 0 || exportingExpenses}
+                                    >
+                                        {exportingExpenses ? (
+                                            <ActivityIndicator size="small" color="#874E3B" />
+                                        ) : (
+                                            <Feather
+                                                name="download"
+                                                size={18}
+                                                color={(allExpenses.length === 0) ? "#C4A484" : "#874E3B"}
+                                            />
+                                        )}
+                                    </TouchableOpacity>
+
+                                    {/* Print button */}
                                     <TouchableOpacity
                                         style={[
                                             styles.printButton,
@@ -1783,6 +1934,23 @@ export default function OthersScreen() {
                                             color={(!isBluetoothConnected || allExpenses.length === 0) ? "#C4A484" : "#874E3B"}
                                         />
                                     </TouchableOpacity>
+
+                                    {/* ✅ NEW: Delete All button */}
+                                    <TouchableOpacity
+                                        style={[
+                                            styles.deleteAllButton,
+                                            allExpenses.length === 0 && styles.deleteAllButtonDisabled
+                                        ]}
+                                        onPress={deleteAllExpenses}
+                                        disabled={allExpenses.length === 0}
+                                    >
+                                        <Feather
+                                            name="trash-2"
+                                            size={18}
+                                            color={allExpenses.length === 0 ? "#C4A484" : "#DC2626"}
+                                        />
+                                    </TouchableOpacity>
+
                                     <TouchableOpacity onPress={closeExpensesModal} style={styles.closeButton}>
                                         <Feather name="x" size={24} color="#874E3B" />
                                     </TouchableOpacity>
@@ -2115,6 +2283,13 @@ const styles = StyleSheet.create({
         borderWidth: 1, borderColor: '#854442',
     },
     printButtonDisabled: { backgroundColor: '#F5E6D3', borderColor: '#C4A484' },
+    // ✅ NEW: Delete All button style
+    deleteAllButton: {
+        width: 40, height: 40, borderRadius: 8, backgroundColor: '#FEF2F2',
+        justifyContent: 'center', alignItems: 'center',
+        borderWidth: 1, borderColor: '#DC2626',
+    },
+    deleteAllButtonDisabled: { backgroundColor: '#F5E6D3', borderColor: '#C4A484' },
     exportSummary: {
         backgroundColor: '#F5E6D3', padding: 12, borderRadius: 8,
         marginBottom: 12, borderWidth: 1, borderColor: '#854442',

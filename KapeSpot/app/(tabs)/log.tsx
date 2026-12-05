@@ -17,28 +17,22 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Feather } from "@expo/vector-icons";
 import Navbar from '@/components/Navbar';
-import { NetworkScanner } from '@/lib/network-scanner';
 import { useFocusEffect } from '@react-navigation/native';
 import React from 'react';
-import { OfflineSyncService } from '@/lib/offline-sync';
 import { PermissionsAndroid } from 'react-native';
 import {
     getFirestore,
     collection,
     getDocs,
     query,
-    where,
     orderBy,
     deleteDoc,
     doc,
     onSnapshot
 } from 'firebase/firestore';
 import { app } from '@/lib/firebase-config';
-import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
-import * as RNFS from 'react-native-fs';
-import BleManager from 'react-native-ble-manager';
-import ReactNativeBlobUtil from 'react-native-blob-util'; 
+//import ReactNativeBlobUtil from 'react-native-blob-util';
 
 interface OrderItem {
     name: string;
@@ -63,19 +57,11 @@ interface OrderData {
     order_type?: string;
     updated_at?: string;
     notes?: string;
-    // ✅ NEW: Payment details
+    // ✅ Payment details
     paymentMethod?: 'cash' | 'e-wallet';
     cashAmount?: number;
     change?: number;
     referenceNumber?: string;
-}
-
-interface BluetoothConnection {
-    connected: boolean;
-    deviceName: string;
-    peripheralId: string;
-    serviceId: string;
-    connectedAt: string | null;
 }
 
 interface GroupedExportItem {
@@ -93,7 +79,6 @@ const CARD_WIDTH = (width - (CARD_MARGIN * 10)) / 2;
 export default function LogScreen() {
     const [orders, setOrders] = useState<OrderData[]>([]);
     const [loading, setLoading] = useState(false);
-    const [isOnlineMode, setIsOnlineMode] = useState<boolean>(false);
     const [selectedOrder, setSelectedOrder] = useState<OrderData | null>(null);
     const [showOrderModal, setShowOrderModal] = useState(false);
     const [filter, setFilter] = useState<'all' | 'unpaid' | 'paid' | 'cancelled'>('all');
@@ -107,9 +92,6 @@ export default function LogScreen() {
         customerNames: string[];
         dates: string[];
     }[]>([]);
-    const [isBluetoothConnected, setIsBluetoothConnected] = useState<boolean>(false);
-    const [bluetoothDeviceName, setBluetoothDeviceName] = useState<string>('');
-    const [bluetoothConnection, setBluetoothConnection] = useState<BluetoothConnection | null>(null);
     const [isPrinting, setIsPrinting] = useState(false);
     const [lastUpdate, setLastUpdate] = useState<string>('');
     const [hasFirebaseData, setHasFirebaseData] = useState<boolean>(false);
@@ -118,306 +100,183 @@ export default function LogScreen() {
 
     const db = getFirestore(app);
 
+    // ============================================================
+    // ✅ Real-time Firebase listener for ALL orders
+    // ============================================================
     useEffect(() => {
-        const setupRealTimeListener = async () => {
-            try {
-                const connectionMode = await getConnectionMode();
+        console.log('👂 Setting up real-time Firebase listener for ALL orders...');
 
-                if (connectionMode === 'online') {
-                    console.log('👂 Setting up real-time Firebase listener for ALL orders...');
+        const ordersCollection = collection(db, 'orders');
+        const ordersQuery = query(
+            ordersCollection,
+            orderBy('updated_at', 'desc')
+        );
 
-                    const ordersCollection = collection(db, 'orders');
-                    const ordersQuery = query(
-                        ordersCollection,
-                        orderBy('updated_at', 'desc')
-                    );
+        console.log('📡 Real-time listener query created');
 
-                    console.log('📡 Real-time listener query created');
+        const unsubscribe = onSnapshot(
+            ordersQuery,
+            (snapshot) => {
+                console.log('🔄 Real-time update received from Firebase');
+                console.log('📊 Number of orders in snapshot:', snapshot.size);
 
-                    const unsubscribe = onSnapshot(ordersQuery,
-                        (snapshot) => {
-                            console.log('🔄 Real-time update received from Firebase');
-                            console.log('📊 Number of orders in snapshot:', snapshot.size);
+                const firebaseOrders: OrderData[] = [];
 
-                            const firebaseOrders: OrderData[] = [];
+                snapshot.forEach((docSnap) => {
+                    const docData = docSnap.data();
 
-                            snapshot.forEach((doc) => {
-                                const docData = doc.data();
-                                
-
-                                const order: OrderData = {
-                                    orderId: docData.orderId || doc.id,
-                                    customerName: docData.customerName || 'Unknown Customer',
-                                    items: docData.items || [],
-                                    subtotal: Number(docData.subtotal) || 0,
-                                    total: Number(docData.total) || 0,
-                                    timestamp: docData.timestamp || docData.created_at || new Date().toISOString(),
-                                    status: docData.status || 'unpaid',
-                                    firebaseId: doc.id,
-                                    allItemsReady: docData.allItemsReady || false,
-                                    created_at: docData.created_at,
-                                    cups_used: docData.cups_used,
-                                    order_type: docData.order_type,
-                                    updated_at: docData.updated_at,
-                                    notes: docData.notes || '',
-                                    // ✅ NEW: Map payment fields
-                                    paymentMethod: docData.payment_method || docData.paymentMethod,
-                                    cashAmount: docData.cash_amount || docData.cashAmount,
-                                    change: docData.change_amount || docData.change,
-                                    referenceNumber: docData.reference_number || docData.referenceNumber
-                                };
-
-                                firebaseOrders.push(order);
-                            });
-
-                            console.log('✅ Processed orders count:', firebaseOrders.length);
-
-                            firebaseOrders.sort((a, b) => {
-                                const timeA = a.updated_at || a.timestamp || a.created_at || new Date().toISOString();
-                                const timeB = b.updated_at || b.timestamp || b.created_at || new Date().toISOString();
-                                return new Date(timeB).getTime() - new Date(timeA).getTime();
-                            });
-
-                            const hasData = firebaseOrders.length > 0;
-                            setHasFirebaseData(hasData);
-                            console.log('📦 Firebase has data:', hasData);
-
-                            setOrders(firebaseOrders);
-                            setLastUpdate(new Date().toLocaleTimeString());
-                            console.log('🎯 Orders state updated with:', firebaseOrders.length, 'orders');
-                        },
-                        (error) => {
-                            console.error('💥 Real-time listener error:', error);
-                            loadOrders();
-                        }
-                    );
-
-                    console.log('✅ Real-time listener setup complete');
-
-                    return () => {
-                        console.log('🧹 Cleaning up real-time listener');
-                        unsubscribe();
+                    const order: OrderData = {
+                        orderId: docData.orderId || docSnap.id,
+                        customerName: docData.customerName || 'Unknown Customer',
+                        items: docData.items || [],
+                        subtotal: Number(docData.subtotal) || 0,
+                        total: Number(docData.total) || 0,
+                        timestamp: docData.timestamp || docData.created_at || new Date().toISOString(),
+                        status: docData.status || 'unpaid',
+                        firebaseId: docSnap.id,
+                        allItemsReady: docData.allItemsReady || false,
+                        created_at: docData.created_at,
+                        cups_used: docData.cups_used,
+                        order_type: docData.order_type,
+                        updated_at: docData.updated_at,
+                        notes: docData.notes || '',
+                        paymentMethod: docData.payment_method || docData.paymentMethod,
+                        cashAmount: docData.cash_amount || docData.cashAmount,
+                        change: docData.change_amount || docData.change,
+                        referenceNumber: docData.reference_number || docData.referenceNumber
                     };
-                }
-            } catch (error) {
-                console.log('💥 Real-time listener setup error:', error);
+
+                    firebaseOrders.push(order);
+                });
+
+                console.log('✅ Processed orders count:', firebaseOrders.length);
+
+                firebaseOrders.sort((a, b) => {
+                    const timeA = a.updated_at || a.timestamp || a.created_at || new Date().toISOString();
+                    const timeB = b.updated_at || b.timestamp || b.created_at || new Date().toISOString();
+                    return new Date(timeB).getTime() - new Date(timeA).getTime();
+                });
+
+                const hasData = firebaseOrders.length > 0;
+                setHasFirebaseData(hasData);
+                console.log('📦 Firebase has data:', hasData);
+
+                setOrders(firebaseOrders);
+                setLastUpdate(new Date().toLocaleTimeString());
+                console.log('🎯 Orders state updated with:', firebaseOrders.length, 'orders');
+            },
+            (error) => {
+                console.error('💥 Real-time listener error:', error);
                 loadOrders();
             }
-        };
+        );
 
-        setupRealTimeListener();
-    }, []);
-
-    useEffect(() => {
-        const checkBluetoothConnection = async () => {
-            try {
-                const syncService = OfflineSyncService.getInstance();
-                const bluetoothInfo = await syncService.getItem('bluetoothConnection');
-
-                if (bluetoothInfo) {
-                    const connectionData: BluetoothConnection = JSON.parse(bluetoothInfo);
-                    setIsBluetoothConnected(connectionData.connected || false);
-                    setBluetoothDeviceName(connectionData.deviceName || 'Bluetooth Device');
-                    setBluetoothConnection(connectionData);
-                } else {
-                    setIsBluetoothConnected(false);
-                    setBluetoothDeviceName('');
-                    setBluetoothConnection(null);
-                }
-            } catch (error) {
-                console.error('Error checking Bluetooth connection:', error);
-                setIsBluetoothConnected(false);
-                setBluetoothDeviceName('');
-                setBluetoothConnection(null);
-            }
-        };
-
-        checkBluetoothConnection();
-
-        const intervalId = setInterval(checkBluetoothConnection, 3000);
+        console.log('✅ Real-time listener setup complete');
 
         return () => {
-            clearInterval(intervalId);
+            console.log('🧹 Cleaning up real-time listener');
+            unsubscribe();
         };
     }, []);
 
-    const getConnectionMode = async (): Promise<'online' | 'offline'> => {
-        try {
-            const mode = await NetworkScanner.getApiBaseUrl();
-            const isOnline = mode === 'online';
-            setIsOnlineMode(isOnline);
-            return mode;
-        } catch (error) {
-            console.log('❌ Error checking connection mode:', error);
-            setIsOnlineMode(false);
-            return 'offline';
-        }
-    };
-
-    const getOrderNumberIndicator = (orders: OrderData[], orderId: string) => {
-        const index = orders.findIndex(order => order.orderId === orderId);
-        return (index + 1).toString().padStart(2, '0');
-    };
-
+    // ============================================================
+    // ✅ Manual load (backup refresh) — Firebase only
+    // ============================================================
     const loadOrders = async () => {
         console.log('🚀 Starting loadOrders...');
         setLoading(true);
         try {
-            const syncService = OfflineSyncService.getInstance();
-            const connectionMode = await getConnectionMode();
-            console.log('📡 Connection mode:', connectionMode);
+            const ordersCollection = collection(db, 'orders');
+            const ordersQuery = query(
+                ordersCollection,
+                orderBy('updated_at', 'desc')
+            );
+            console.log('📡 Executing manual Firebase query...');
+            const ordersSnapshot = await getDocs(ordersQuery);
+            console.log('✅ Manual query completed, documents:', ordersSnapshot.size);
 
-            let allOrders: OrderData[] = [];
+            const firebaseOrders: OrderData[] = ordersSnapshot.docs.map(docSnap => {
+                const data = docSnap.data();
+                console.log('📋 Loading order:', data.orderId);
 
-            if (connectionMode === 'offline') {
-                console.log('📱 Loading ALL orders from local storage...');
-                const localOrders = await syncService.getPendingReceipts();
-                allOrders = localOrders;
-                console.log('📱 Local orders loaded:', allOrders.length);
+                return {
+                    orderId: data.orderId || docSnap.id,
+                    customerName: data.customerName || 'Unknown Customer',
+                    items: data.items || [],
+                    subtotal: Number(data.subtotal) || 0,
+                    total: Number(data.total) || 0,
+                    timestamp: data.timestamp || data.created_at || new Date().toISOString(),
+                    status: data.status || 'unpaid',
+                    firebaseId: docSnap.id,
+                    allItemsReady: data.allItemsReady || false,
+                    created_at: data.created_at,
+                    cups_used: data.cups_used,
+                    order_type: data.order_type,
+                    updated_at: data.updated_at,
+                    notes: data.notes || '',
+                    paymentMethod: data.payment_method || data.paymentMethod,
+                    cashAmount: data.cash_amount || data.cashAmount,
+                    change: data.change_amount || data.change,
+                    referenceNumber: data.reference_number || data.referenceNumber
+                };
+            });
 
-                allOrders.sort((a, b) => {
-                    const timeA = a.timestamp || new Date().toISOString();
-                    const timeB = b.timestamp || new Date().toISOString();
-                    return new Date(timeB).getTime() - new Date(timeA).getTime();
-                });
-                setOrders(allOrders);
-                setLastUpdate(new Date().toLocaleTimeString());
+            setHasFirebaseData(firebaseOrders.length > 0);
 
-            } else {
-                console.log('🔥 Online mode - Manual refresh as backup...');
+            firebaseOrders.sort((a, b) => {
+                const timeA = a.timestamp || new Date().toISOString();
+                const timeB = b.timestamp || new Date().toISOString();
+                return new Date(timeB).getTime() - new Date(timeA).getTime();
+            });
 
-                try {
-                    const ordersCollection = collection(db, 'orders');
-                    const ordersQuery = query(
-                        ordersCollection,
-                        orderBy('updated_at', 'desc')
-                    );
-                    console.log('📡 Executing manual Firebase query...');
-                    const ordersSnapshot = await getDocs(ordersQuery);
-                    console.log('✅ Manual query completed, documents:', ordersSnapshot.size);
-
-                    const firebaseOrders: OrderData[] = ordersSnapshot.docs.map(doc => {
-                        const data = doc.data();
-                        console.log('📋 Loading order:', data.orderId);
-
-                        return {
-                            orderId: data.orderId || doc.id,
-                            customerName: data.customerName || 'Unknown Customer',
-                            items: data.items || [],
-                            subtotal: Number(data.subtotal) || 0,
-                            total: Number(data.total) || 0,
-                            timestamp: data.timestamp || data.created_at || new Date().toISOString(),
-                            status: data.status || 'unpaid',
-                            firebaseId: doc.id,
-                            allItemsReady: data.allItemsReady || false,
-                            created_at: data.created_at,
-                            cups_used: data.cups_used,
-                            order_type: data.order_type,
-                            updated_at: data.updated_at,
-                            notes: data.notes || '',
-                            // ✅ NEW: Map payment fields
-                            paymentMethod: data.payment_method || data.paymentMethod,
-                            cashAmount: data.cash_amount || data.cashAmount,
-                            change: data.change_amount || data.change,
-                            referenceNumber: data.reference_number || data.referenceNumber
-                        };
-                    });
-
-                    allOrders = firebaseOrders;
-
-                    setHasFirebaseData(firebaseOrders.length > 0);
-
-                    allOrders.sort((a, b) => {
-                        const timeA = a.timestamp || new Date().toISOString();
-                        const timeB = b.timestamp || new Date().toISOString();
-                        return new Date(timeB).getTime() - new Date(timeA).getTime();
-                    });
-
-                    setOrders(allOrders);
-                    setLastUpdate(new Date().toLocaleTimeString());
-                    console.log('🔥 Manual refresh completed:', allOrders.length);
-
-                } catch (firebaseError) {
-                    console.log('⚠️ Manual refresh failed, falling back to local storage:', firebaseError);
-
-                    const localOrders = await syncService.getPendingReceipts();
-                    allOrders = localOrders;
-
-                    allOrders.sort((a, b) => {
-                        const timeA = a.timestamp || new Date().toISOString();
-                        const timeB = b.timestamp || new Date().toISOString();
-                        return new Date(timeB).getTime() - new Date(timeA).getTime();
-                    });
-
-                    setOrders(allOrders);
-                    setLastUpdate(new Date().toLocaleTimeString());
-                    console.log('📱 Fallback to local orders:', allOrders.length);
-                }
-            }
-
+            setOrders(firebaseOrders);
+            setLastUpdate(new Date().toLocaleTimeString());
+            console.log('🔥 Manual refresh completed:', firebaseOrders.length);
         } catch (error) {
-            console.error('❌ Error loading orders:', error);
-            try {
-                const syncService = OfflineSyncService.getInstance();
-                const localOrders = await syncService.getPendingReceipts();
-                const filteredOrders = localOrders;
-
-                filteredOrders.sort((a, b) => {
-                    const timeA = a.timestamp || new Date().toISOString();
-                    const timeB = b.timestamp || new Date().toISOString();
-                    return new Date(timeB).getTime() - new Date(timeA).getTime();
-                });
-
-                setOrders(filteredOrders);
-                setLastUpdate(new Date().toLocaleTimeString());
-                console.log('📱 Emergency fallback to local orders:', filteredOrders.length);
-            } catch (fallbackError) {
-                console.error('❌ Emergency fallback failed:', fallbackError);
-                setOrders([]);
-            }
+            console.error('❌ Error loading orders from Firebase:', error);
+            Alert.alert('Error', 'Failed to load orders from Firebase. Please check your connection.');
+            setOrders([]);
+            setHasFirebaseData(false);
         } finally {
             setLoading(false);
         }
     };
 
+    // ============================================================
+    // ✅ Firebase data check
+    // ============================================================
     const checkFirebaseData = async () => {
         try {
-            const connectionMode = await getConnectionMode();
+            console.log('🔍 Starting Firebase data check...');
+            setCheckingFirebase(true);
 
-            if (connectionMode === 'online') {
-                console.log('🔍 Starting Firebase data check...');
-                setCheckingFirebase(true);
+            const ordersCollection = collection(db, 'orders');
+            console.log('📡 Querying Firebase orders collection...');
 
-                const ordersCollection = collection(db, 'orders');
-                console.log('📡 Querying Firebase orders collection...');
+            const snapshot = await getDocs(ordersCollection);
+            const hasData = !snapshot.empty;
 
-                const snapshot = await getDocs(ordersCollection);
-                const hasData = !snapshot.empty;
+            console.log('✅ Firebase query completed');
+            console.log('📊 Snapshot size:', snapshot.size);
+            console.log('📦 Has data:', hasData);
 
-                console.log('✅ Firebase query completed');
-                console.log('📊 Snapshot size:', snapshot.size);
-                console.log('📦 Has data:', hasData);
+            setHasFirebaseData(hasData);
 
-                setHasFirebaseData(hasData);
-
-                if (hasData) {
-                    console.log('🎉 Firebase has orders! Listing all orders:');
-                    snapshot.forEach((doc) => {
-                        const data = doc.data();
-                        console.log('📋 Order found:', {
-                            id: doc.id,
-                            orderId: data.orderId,
-                            status: data.status,
-                            customerName: data.customerName,
-                            total: data.total,
-                            timestamp: data.timestamp
-                        });
+            if (hasData) {
+                console.log('🎉 Firebase has orders! Listing all orders:');
+                snapshot.forEach((docSnap) => {
+                    const data = docSnap.data();
+                    console.log('📋 Order found:', {
+                        id: docSnap.id,
+                        orderId: data.orderId,
+                        status: data.status,
+                        customerName: data.customerName,
+                        total: data.total,
+                        timestamp: data.timestamp
                     });
-                } else {
-                    console.log('❌ No orders found in Firebase');
-                }
+                });
             } else {
-                console.log('📱 Offline mode - skipping Firebase check');
+                console.log('❌ No orders found in Firebase');
             }
         } catch (error) {
             console.log('💥 Error checking Firebase data:', error);
@@ -435,10 +294,13 @@ export default function LogScreen() {
         }, [])
     );
 
+    // ============================================================
+    // ✅ Delete all orders — Firebase only
+    // ============================================================
     const deleteAllOrders = async () => {
         Alert.alert(
             'Delete All Orders',
-            'Are you sure you want to delete ALL orders from both Firebase and Local Storage? This action cannot be undone.',
+            'Are you sure you want to delete ALL orders from Firebase? This action cannot be undone.',
             [
                 {
                     text: 'Cancel',
@@ -450,57 +312,24 @@ export default function LogScreen() {
                     onPress: async () => {
                         try {
                             setLoading(true);
-                            const syncService = OfflineSyncService.getInstance();
-                            const connectionMode = await getConnectionMode();
+                            console.log('🗑️ Starting to delete all orders from Firebase...');
 
-                            let firebaseDeletedCount = 0;
-                            let localDeletedCount = 0;
+                            const ordersCollection = collection(db, 'orders');
+                            const ordersSnapshot = await getDocs(ordersCollection);
 
-                            console.log('🗑️ Starting to delete all orders...');
+                            let deletedCount = 0;
+                            const deletePromises = ordersSnapshot.docs.map(async (document) => {
+                                await deleteDoc(doc(db, 'orders', document.id));
+                                deletedCount++;
+                            });
 
-                            if (connectionMode === 'online') {
-                                try {
-                                    console.log('🔥 Deleting orders from Firebase...');
-                                    const ordersCollection = collection(db, 'orders');
-                                    const ordersSnapshot = await getDocs(ordersCollection);
+                            await Promise.all(deletePromises);
+                            console.log(`✅ Successfully deleted ${deletedCount} orders from Firebase`);
 
-                                    const deletePromises = ordersSnapshot.docs.map(async (document) => {
-                                        await deleteDoc(doc(db, 'orders', document.id));
-                                        firebaseDeletedCount++;
-                                    });
-
-                                    await Promise.all(deletePromises);
-                                    console.log(`✅ Successfully deleted ${firebaseDeletedCount} orders from Firebase`);
-                                    setHasFirebaseData(false);
-                                } catch (firebaseError) {
-                                    console.error('❌ Error deleting from Firebase:', firebaseError);
-                                }
-                            }
-
-                            try {
-                                console.log('📱 Deleting orders from Local Storage...');
-
-                                const localOrders = await syncService.getPendingReceipts();
-                                localDeletedCount = localOrders.length;
-
-                                await syncService.setItem('pendingReceipts', JSON.stringify([]));
-
-                                console.log(`✅ Successfully deleted ${localDeletedCount} orders from Local Storage`);
-                            } catch (localError) {
-                                console.error('❌ Error deleting from Local Storage:', localError);
-                            }
-
-                            let successMessage = '';
-                            if (connectionMode === 'online') {
-                                successMessage = `Deleted ${firebaseDeletedCount} orders from Firebase and ${localDeletedCount} orders from Local Storage.`;
-                            } else {
-                                successMessage = `Deleted ${localDeletedCount} orders from Local Storage.`;
-                            }
-
-                            Alert.alert('Success', successMessage);
+                            setHasFirebaseData(false);
+                            Alert.alert('Success', `Deleted ${deletedCount} orders from Firebase.`);
 
                             await loadOrders();
-
                         } catch (error) {
                             console.error('❌ Error deleting orders:', error);
                             Alert.alert('Error', 'Failed to delete orders. Please try again.');
@@ -513,6 +342,9 @@ export default function LogScreen() {
         );
     };
 
+    // ============================================================
+    // ✅ Aggregate items from DONE orders
+    // ============================================================
     const showAllItems = () => {
         try {
             const itemsMap = new Map<string, {
@@ -526,14 +358,13 @@ export default function LogScreen() {
             }>();
 
             orders.forEach(order => {
-                // Only include DONE orders for the items list
                 if (order.status === 'paid') {
                     order.items.forEach(item => {
                         if (!item.cancelled) {
                             const itemKey = item.name.trim().toLowerCase();
                             const originalName = item.name;
                             const orderDate = new Date(order.timestamp).toLocaleDateString();
-                            
+
                             if (itemsMap.has(itemKey)) {
                                 const existing = itemsMap.get(itemKey)!;
                                 existing.quantity += item.quantity;
@@ -563,10 +394,10 @@ export default function LogScreen() {
                 }
             });
 
-            const groupedItems = Array.from(itemsMap.values()).sort((a, b) => 
+            const groupedItems = Array.from(itemsMap.values()).sort((a, b) =>
                 a.name.localeCompare(b.name)
             );
-            
+
             setAllItems(groupedItems);
             setShowItemsModal(true);
         } catch (error) {
@@ -575,6 +406,9 @@ export default function LogScreen() {
         }
     };
 
+    // ============================================================
+    // ✅ CSV generation
+    // ============================================================
     const generateGroupedItemsCSV = (items: any[]): string => {
         let csvContent = 'ITEMS,QNTY,PRICE OF THE ITEM,TOTAL SALES,DATE ORDERED\n';
 
@@ -597,7 +431,7 @@ export default function LogScreen() {
             const datesString = item.dates.join(', ');
 
             csvContent += `"${cleanItemName}","${quantity}","₱${unitPrice.toFixed(2)}","₱${totalSales.toFixed(2)}","${datesString}"\n`;
-            
+
             grandTotalSales += totalSales;
             totalQuantity += quantity;
         });
@@ -613,6 +447,9 @@ export default function LogScreen() {
         return csvContent;
     };
 
+    // ============================================================
+    // ✅ Export grouped items to CSV
+    // ============================================================
     const exportGroupedItemsToExcel = async () => {
         if (allItems.length === 0) {
             Alert.alert('No Data', 'There are no items to export.');
@@ -620,11 +457,11 @@ export default function LogScreen() {
         }
 
         setExportingItems(true);
-        
+
         try {
             if (Platform.OS === 'android') {
                 const androidVersion = parseInt(String(Platform.Version), 10);
-                
+
                 if (androidVersion < 29) {
                     const granted = await PermissionsAndroid.request(
                         PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
@@ -646,15 +483,15 @@ export default function LogScreen() {
             const csvContent = generateGroupedItemsCSV(allItems);
             const timestamp = new Date().toISOString().split('T')[0];
             const fileName = `KapeSpot_Items_Report_${timestamp}.csv`;
-            
+
             let filePath = '';
-            
+
             if (Platform.OS === 'android') {
                 const possiblePaths = [
-                    '/storage/Download', 
+                    '/storage/Download',
                     ReactNativeBlobUtil.fs.dirs.DownloadDir,
                 ];
-                
+
                 let workingPath = '';
                 for (const path of possiblePaths) {
                     try {
@@ -668,7 +505,7 @@ export default function LogScreen() {
                         console.log('Path not accessible:', path);
                     }
                 }
-                
+
                 if (!workingPath) {
                     workingPath = '/storage/Download';
                     try {
@@ -677,30 +514,30 @@ export default function LogScreen() {
                         console.log('Folder creation skipped:', e);
                     }
                 }
-                
+
                 filePath = `${workingPath}/${fileName}`;
             } else {
                 const dirs = ReactNativeBlobUtil.fs.dirs;
                 filePath = `${dirs.DocumentDir}/${fileName}`;
             }
-            
+
             console.log('📁 Saving to:', filePath);
-            
+
             await ReactNativeBlobUtil.fs.writeFile(filePath, csvContent, 'utf8');
-            
+
             const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
-            
+
             if (!fileExists) {
                 throw new Error('File save failed - file not found after write');
             }
-            
+
             const fileInfo = await ReactNativeBlobUtil.fs.stat(filePath);
             console.log('✅ File saved:', fileInfo);
-            
+
             const totalUniqueItems = allItems.length;
             const totalQuantitySold = allItems.reduce((sum, item) => sum + item.quantity, 0);
             const grandTotalSales = allItems.reduce((sum, item) => sum + item.totalPrice, 0);
-            
+
             Alert.alert(
                 '✅ Export Successful!',
                 `📊 ${totalUniqueItems} unique items\n🥤 ${totalQuantitySold} servings\n💰 ₱${grandTotalSales.toFixed(2)}\n\n📄 ${fileName}\n📂 storage/Download/`,
@@ -715,7 +552,7 @@ export default function LogScreen() {
                     }
                 ]
             );
-            
+
         } catch (error: any) {
             console.error('Export error:', error);
             Alert.alert('Export Failed', error?.message || 'Unknown error occurred');
@@ -727,12 +564,12 @@ export default function LogScreen() {
     const downloadFileNow = async (filePath: string, fileName: string) => {
         try {
             const exists = await ReactNativeBlobUtil.fs.exists(filePath);
-            
+
             if (!exists) {
                 Alert.alert('Error', 'File not found. Please export again.');
                 return;
             }
-            
+
             if (Platform.OS === 'android') {
                 await ReactNativeBlobUtil.android.addCompleteDownload({
                     title: fileName,
@@ -741,7 +578,7 @@ export default function LogScreen() {
                     path: filePath,
                     showNotification: true,
                 });
-                
+
                 Alert.alert(
                     '✅ Download Complete!',
                     `File saved to:\n📂 ${filePath}\n\nCheck your File Manager or Downloads app.`,
@@ -754,118 +591,10 @@ export default function LogScreen() {
                     UTI: 'public.comma-separated-values-text'
                 });
             }
-            
+
         } catch (error: any) {
             console.error('Download error:', error);
             Alert.alert('Download Failed', error?.message || 'Unable to download file');
-        }
-    };
-
-    const openDownloadedFile = async (filePath: string) => {
-        try {
-            const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
-            
-            if (!fileExists) {
-                Alert.alert('File Not Found', 'The file has been moved or deleted.');
-                return;
-            }
-            
-            if (Platform.OS === 'android') {
-                await ReactNativeBlobUtil.android.actionViewIntent(filePath, 'text/csv');
-            } else {
-                await Sharing.shareAsync(filePath, {
-                    mimeType: 'text/csv',
-                    dialogTitle: 'Share CSV File',
-                });
-            }
-        } catch (error) {
-            console.error('Error opening file:', error);
-            Alert.alert('Cannot Open', 'Please use File Manager to open the file from Downloads folder.');
-        }
-    };
-
-    const openDownloadsFolder = async () => {
-        try {
-            if (Platform.OS === 'android') {
-                const downloadsPath = ReactNativeBlobUtil.fs.dirs.DownloadDir;
-                await ReactNativeBlobUtil.android.actionViewIntent(downloadsPath, 'resource/folder');
-            } else {
-                Alert.alert(
-                    'iOS Instructions',
-                    'Open the Files app and go to Downloads folder to find your CSV file.',
-                    [{ text: 'OK' }]
-                );
-            }
-        } catch (error) {
-            Alert.alert(
-                'Downloads Folder',
-                `Your file is saved in the Downloads folder.\n\nPath: ${ReactNativeBlobUtil.fs.dirs.DownloadDir}`,
-                [{ text: 'OK' }]
-            );
-        }
-    };
-
-    const downloadFileToDevice = async (filePath: string, fileName: string) => {
-        try {
-            const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
-            
-            if (!fileExists) {
-                Alert.alert('File Not Found', 'The file does not exist. Please export again.');
-                return;
-            }
-
-            if (Platform.OS === 'android') {
-                await ReactNativeBlobUtil.android.actionViewIntent(filePath, 'text/csv');
-                
-                Alert.alert(
-                    '✅ Download Complete!',
-                    `File "${fileName}" has been saved to your Downloads folder.\n\nYou can find it in:\n• File Manager > Downloads\n• Download Manager app`,
-                    [{ text: 'OK' }]
-                );
-            } else {
-                const shareOptions = {
-                    title: 'Save CSV File',
-                    url: filePath,
-                    type: 'text/csv'
-                };
-                await Share.share(shareOptions);
-            }
-        } catch (error) {
-            console.error('Download error:', error);
-            Alert.alert(
-                'Download Failed',
-                'Unable to download file. Please check storage permissions.'
-            );
-        }
-    };
-
-    const openFileManager = async (filePath: string) => {
-        try {
-            if (Platform.OS === 'android') {
-                const fileExists = await ReactNativeBlobUtil.fs.exists(filePath);
-                
-                if (!fileExists) {
-                    Alert.alert('File Not Found', 'The file no longer exists. Please export again.');
-                    return;
-                }
-                
-                await ReactNativeBlobUtil.android.actionViewIntent(filePath, 'text/csv');
-            } else {
-                const shareOptions = {
-                    title: 'Share CSV File',
-                    url: `file://${filePath}`,
-                    type: 'text/csv'
-                };
-                await Share.share(shareOptions);
-            }
-        } catch (error) {
-            console.error('Error opening file manager:', error);
-            const fileName = filePath.split('/').pop();
-            Alert.alert(
-                '📁 File Location',
-                `Your CSV file has been saved to:\n\n📂 Downloads folder\n📄 File: ${fileName}\n\nTo access it:\n1. Open your File Manager app\n2. Navigate to Downloads folder\n3. Look for ${fileName}`,
-                [{ text: 'OK' }]
-            );
         }
     };
 
@@ -909,7 +638,6 @@ export default function LogScreen() {
         }
     };
 
-    // NEW: Get display label for status (PAID → DONE, UNPAID → PENDING)
     const getStatusLabel = (status: string) => {
         switch (status) {
             case 'paid': return 'DONE';
@@ -942,6 +670,11 @@ export default function LogScreen() {
 
     const getActiveItemsCount = (items: any[]) => {
         return items.filter(item => !item.cancelled).length;
+    };
+
+    const getOrderNumberIndicator = (orders: OrderData[], orderId: string) => {
+        const index = orders.findIndex(order => order.orderId === orderId);
+        return (index + 1).toString().padStart(2, '0');
     };
 
     const renderOrdersGrid = () => {
@@ -999,10 +732,10 @@ export default function LogScreen() {
 
                             {order.order_type && (
                                 <ThemedView style={styles.orderTypeTag}>
-                                    <Feather 
-                                        name={order.order_type === 'dine-in' ? "coffee" : "shopping-bag"} 
-                                        size={8} 
-                                        color="#FFFEEA" 
+                                    <Feather
+                                        name={order.order_type === 'dine-in' ? "coffee" : "shopping-bag"}
+                                        size={8}
+                                        color="#FFFEEA"
                                     />
                                     <ThemedText style={styles.orderTypeTagText}>
                                         {order.order_type === 'dine-in' ? 'DINE IN' : 'TAKE OUT'}
@@ -1112,7 +845,6 @@ export default function LogScreen() {
                                 </ThemedView>
                             </ThemedView>
 
-                            {/* Filter Buttons - CHANGED PAID→DONE, UNPAID→PENDING */}
                             <ThemedView style={styles.filterContainer}>
                                 <TouchableOpacity
                                     style={[
@@ -1320,7 +1052,7 @@ export default function LogScreen() {
                                         </ScrollView>
                                     </ThemedView>
 
-                                    {/* ✅ UPDATED: SUBTOTAL, PAYMENT INFO, & CHANGE */}
+                                    {/* ✅ SUBTOTAL, PAYMENT INFO, & CHANGE */}
                                     <ThemedView style={styles.paymentDetailsSection}>
                                         <ThemedView style={styles.paymentDetailRow}>
                                             <ThemedText style={styles.paymentDetailLabel}>SUB TOTAL:</ThemedText>
@@ -1444,6 +1176,7 @@ export default function LogScreen() {
     );
 }
 
+// ============ STYLES (UNCHANGED) ============
 const styles = StyleSheet.create({
     container: {
         flex: 1,
